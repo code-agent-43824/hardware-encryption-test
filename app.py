@@ -1190,10 +1190,31 @@ def sign_once(session, funcs, private_key, mechanism, data_pointer, data_size, s
                 ctypes.byref(output_length),
             )
             rv_ok(rv, "C_Sign(data, retry)")
+            # ulSignatureLen после повторного вызова сообщает недоверенный
+            # модуль: валидируем здесь, как в retry-ветке
+            # encrypt_with_generated_key, — тот же контракт «0 или
+            # завышенная длина до использования». Проверка внутри try, чтобы
+            # retry-буфер затирался при ошибке: sign_once ни при каком исходе
+            # не возвращает непроверенную длину и незатёртый буфер, даже если
+            # вызывающий код не делает собственной проверки (у sign_file она
+            # остаётся для основного пути). Нулевая длина подписи невалидна
+            # всегда — в отличие от шифротекста пустого входа, подпись
+            # не бывает пустой.
+            signature_length = int(output_length.value)
+            if signature_length == 0:
+                raise InvalidModuleLengthError(
+                    f"Модуль вернул некорректную длину подписи: 0 "
+                    f"(ёмкость буфера {needed})"
+                )
+            if signature_length > needed:
+                raise InvalidModuleLengthError(
+                    f"Модуль вернул некорректную длину подписи: "
+                    f"{signature_length} > ёмкости буфера {needed}"
+                )
         except BaseException:
             ctypes.memset(retry_buffer, 0, len(retry_buffer))
             raise
-        return time.perf_counter() - started, int(output_length.value), retry_buffer
+        return time.perf_counter() - started, signature_length, retry_buffer
     rv_ok(rv, "C_Sign(data)")
     # По PKCS#11 C_Sign записывает в output_length фактическую длину подписи:
     # возвращаем её, чтобы вызывающий код не печатал и не проверял мусорный
