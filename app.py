@@ -1587,6 +1587,16 @@ def encrypt_file(session, funcs, slot_id):
             # дальше, чтобы процесс завершился с ненулевым кодом.
             print(f"Самопроверка расшифрования: НЕ УСПЕШНО ({error})", file=sys.stderr)
             raise SelfCheckError(f"Самопроверка расшифрования не пройдена: {error}") from error
+        if retry_buffer is not None:
+            # Шифротекст последней измеряемой операции проверен расшифрованием:
+            # retry-буфер больше не нужен и затирается сразу, как и все
+            # промежуточные retry-буферы. Без этого две копии шифротекста
+            # сосуществовали бы до finally. На провале самопроверки буфер
+            # по-прежнему затирается в finally ровно один раз (единый контракт
+            # «ровно одно затирание»).
+            ctypes.memset(retry_buffer, 0, len(retry_buffer))
+            sensitive_buffers.remove(retry_buffer)
+            retry_buffer = None
     finally:
         cleanup_error = None
         # C_DestroyObject объявлен как возвращающий CK_RV, но реальный
@@ -1834,6 +1844,17 @@ def sign_file(session, funcs, slot_id):
         last_signature_bytes = (CK_BYTE * last_signature_length)()
         sensitive_buffers.append(last_signature_bytes)
         ctypes.memmove(last_signature_bytes, last_signature_source, last_signature_length)
+        if previous_retry_buffer is not None:
+            # Подпись последней измеряемой операции скопирована в
+            # last_signature_bytes: retry-буфер больше не нужен и затирается
+            # сразу, как и все промежуточные retry-буферы. Без этого две
+            # копии подписи сосуществовали бы до finally — через всю
+            # самопроверку (C_Verify по всему файлу) и фазу вывода.
+            ctypes.memset(previous_retry_buffer, 0, len(previous_retry_buffer))
+            # Буфер уже затёрт: снимаем с учёта, чтобы finally не затирал его
+            # второй раз (единый контракт «ровно одно затирание»).
+            sensitive_buffers.remove(previous_retry_buffer)
+            previous_retry_buffer = None
         metrics = calculate_benchmark_metrics(file_size, count, operation_times, total_elapsed)
         # В b64encode передаём затираемый буфер напрямую (ctypes-массивы
         # поддерживают buffer-протокол): явная bytes(...)-обёртка создавала бы
