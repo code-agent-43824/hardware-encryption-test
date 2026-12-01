@@ -325,6 +325,33 @@ def wipe_and_release(buffer, sensitive_buffers):
     sensitive_buffers.remove(buffer)
 
 
+class RetryBufferSlot:
+    """Владелец retry-буфера текущей измеряемой операции (encrypt_file/sign_file).
+
+    Единая точка шаблона жизненного цикла retry-буфера, ранее продублированного
+    в encrypt_file и sign_file с разными именами переменных (retry_buffer /
+    previous_retry_buffer): release() затирает предыдущий буфер ДО запуска
+    следующей операции и снимает его с учёта, adopt() регистрирует новый буфер
+    в sensitive_buffers сразу после получения. Расхождение копий этого шаблона
+    было источником дефектов серии 2c45d37/a989316/110e3d1: исправление
+    вносилось в одну копию и забывалось во второй.
+    """
+
+    def __init__(self, sensitive_buffers):
+        self.buffer = None
+        self._sensitive_buffers = sensitive_buffers
+
+    def adopt(self, buffer):
+        self.buffer = buffer
+        if buffer is not None:
+            self._sensitive_buffers.append(buffer)
+
+    def release(self):
+        if self.buffer is not None:
+            wipe_and_release(self.buffer, self._sensitive_buffers)
+            self.buffer = None
+
+
 def bind_function(library, name, argtypes, restype=CK_RV):
     func = getattr(library, name)
     func.argtypes = argtypes
@@ -1498,7 +1525,7 @@ def encrypt_file(session, funcs, slot_id):
     last_params = b""
     last_output_length = 0
     last_output_preview_base64 = ""
-    retry_buffer = None
+    retry_slot = RetryBufferSlot(sensitive_buffers)
 
     try:
         setup_started = time.perf_counter()
@@ -1533,15 +1560,13 @@ def encrypt_file(session, funcs, slot_id):
         if not measured_operations:
             raise PKCS11Error("Нет ни одной операции шифрования: количество и прогрев должны быть больше 0")
         for operation in measured_operations:
-            if retry_buffer is not None:
-                # Затираем retry-буфер предыдущей итерации ДО запуска новой
-                # операции: иначе при падении C_EncryptInit/C_Encrypt буфер с
-                # чувствительным шифротекстом остался бы незатёртым до finally,
-                # а sensitive_buffers удерживал бы до count шифротекстов
-                # одновременно — память освобождается сразу, а не в finally
-                # (при повторяющихся retry это гигабайты).
-                wipe_and_release(retry_buffer, sensitive_buffers)
-                retry_buffer = None
+            # Предыдущий retry-буфер затирается ДО запуска новой операции
+            # (единый путь RetryBufferSlot.release): иначе при падении
+            # C_EncryptInit/C_Encrypt буфер с чувствительным шифротекстом
+            # остался бы незатёртым до finally, а sensitive_buffers удерживал
+            # бы до count шифротекстов одновременно — память освобождается
+            # сразу, а не в finally (при повторяющихся retry это гигабайты).
+            retry_slot.release()
             encrypted_len, operation_elapsed, output_buffer = encrypt_with_generated_key(
                 session,
                 funcs,
@@ -1552,13 +1577,11 @@ def encrypt_file(session, funcs, slot_id):
                 encrypted_buffer,
                 operation,
             )
-            retry_buffer = output_buffer if output_buffer is not encrypted_buffer else None
-            if retry_buffer is not None:
-                # Retry-буфер регистрируем в sensitive_buffers сразу после
-                # получения: единый путь очистки в finally затирает его при
-                # любом исходе (как в sign_file), в дополнение к упреждающему
-                # затиранию перед следующей операцией.
-                sensitive_buffers.append(retry_buffer)
+            # Retry-буфер регистрируем в sensitive_buffers сразу после
+            # получения (RetryBufferSlot.adopt): единый путь очистки в finally
+            # затирает его при любом исходе, в дополнение к упреждающему
+            # затиранию перед следующей операцией.
+            retry_slot.adopt(output_buffer if output_buffer is not encrypted_buffer else None)
             operation_times.append(operation_elapsed)
         total_elapsed = time.perf_counter() - total_started
         last_params = measured_operations[-1]["params"]
@@ -1598,15 +1621,13 @@ def encrypt_file(session, funcs, slot_id):
             # дальше, чтобы процесс завершился с ненулевым кодом.
             print(f"Самопроверка расшифрования: НЕ УСПЕШНО ({error})", file=sys.stderr)
             raise SelfCheckError(f"Самопроверка расшифрования не пройдена: {error}") from error
-        if retry_buffer is not None:
-            # Шифротекст последней измеряемой операции проверен расшифрованием:
-            # retry-буфер больше не нужен и затирается сразу, как и все
-            # промежуточные retry-буферы. Без этого две копии шифротекста
-            # сосуществовали бы до finally. На провале самопроверки буфер
-            # по-прежнему затирается в finally ровно один раз (единый контракт
-            # «ровно одно затирание»).
-            wipe_and_release(retry_buffer, sensitive_buffers)
-            retry_buffer = None
+        # Шифротекст последней измеряемой операции проверен расшифрованием:
+        # retry-буфер больше не нужен и затирается сразу, как и все
+        # промежуточные retry-буферы. Без этого две копии шифротекста
+        # сосуществовали бы до finally. На провале самопроверки буфер
+        # по-прежнему затирается в finally ровно один раз (единый контракт
+        # «ровно одно затирание»).
+        retry_slot.release()
     finally:
         cleanup_error = None
         # C_DestroyObject объявлен как возвращающий CK_RV, но реальный
@@ -1784,16 +1805,14 @@ def sign_file(session, funcs, slot_id):
         total_started = time.perf_counter()
         last_signature_length = 0
         last_signature_source = signature
-        previous_retry_buffer = None
+        retry_slot = RetryBufferSlot(sensitive_buffers)
         for output_length in measured_output_lengths:
-            if previous_retry_buffer is not None:
-                # Затираем retry-буфер подписи предыдущей измеряемой операции
-                # ДО запуска новой: иначе при ошибке или падении недоверенного
-                # модуля в C_SignInit/C_Sign подпись оставалась бы в памяти
-                # незатёртой до finally (тот же порядок, что в encrypt_file);
-                # память освобождается сразу, а не в finally.
-                wipe_and_release(previous_retry_buffer, sensitive_buffers)
-                previous_retry_buffer = None
+            # Предыдущий retry-буфер затирается ДО запуска новой операции
+            # (единый путь RetryBufferSlot.release): иначе при ошибке или
+            # падении недоверенного модуля в C_SignInit/C_Sign подпись
+            # оставалась бы в памяти незатёртой до finally (тот же порядок,
+            # что в encrypt_file); память освобождается сразу, а не в finally.
+            retry_slot.release()
             operation_elapsed, signature_length, retry_buffer = sign_once(
                 session,
                 funcs,
@@ -1804,10 +1823,9 @@ def sign_file(session, funcs, slot_id):
                 signature_pointer,
                 output_length,
             )
-            if retry_buffer is not None:
-                # Retry-буфер добавляем в затирание до любых проверок: при
-                # ошибке ниже finally обязан его затереть.
-                sensitive_buffers.append(retry_buffer)
+            # Retry-буфер добавляем в затирание до любых проверок (единый путь
+            # RetryBufferSlot.adopt): при ошибке ниже finally обязан его затереть.
+            retry_slot.adopt(retry_buffer)
             # ulSignatureLen возвращает недоверенный модуль: при сбое или
             # подмене он может сообщить длину больше ёмкости буфера. Тогда
             # memmove копии подписи и C_Verify читали бы за границей буфера
@@ -1835,7 +1853,6 @@ def sign_file(session, funcs, slot_id):
             if retry_buffer is not None:
                 # Подпись записана в retry-буфер: читаем результат именно из него.
                 last_signature_source = retry_buffer
-                previous_retry_buffer = retry_buffer
             else:
                 last_signature_source = signature
             operation_times.append(operation_elapsed)
@@ -1850,13 +1867,11 @@ def sign_file(session, funcs, slot_id):
         last_signature_bytes = (CK_BYTE * last_signature_length)()
         sensitive_buffers.append(last_signature_bytes)
         ctypes.memmove(last_signature_bytes, last_signature_source, last_signature_length)
-        if previous_retry_buffer is not None:
-            # Подпись последней измеряемой операции скопирована в
-            # last_signature_bytes: retry-буфер больше не нужен и затирается
-            # сразу, как и все промежуточные retry-буферы (единый контракт
-            # «ровно одно затирание»).
-            wipe_and_release(previous_retry_buffer, sensitive_buffers)
-            previous_retry_buffer = None
+        # Подпись последней измеряемой операции скопирована в
+        # last_signature_bytes: retry-буфер (если был) больше не нужен и
+        # затирается сразу, как и все промежуточные retry-буферы (единый
+        # контракт «ровно одно затирание», единый путь RetryBufferSlot.release).
+        retry_slot.release()
         metrics = calculate_benchmark_metrics(file_size, count, operation_times, total_elapsed)
         # В b64encode передаём затираемый буфер напрямую (ctypes-массивы
         # поддерживают buffer-протокол): явная bytes(...)-обёртка создавала бы
