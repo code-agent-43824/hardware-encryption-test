@@ -150,14 +150,19 @@ class DocsHelpersFailLoudlyTests(unittest.TestCase):
         module.CHANGELOG = pathlib.Path("/nonexistent/CHANGELOG.md")
         with self.assertRaises(AssertionError) as ctx:
             changelog_text()
-        self.assertIn("/nonexistent/CHANGELOG.md", str(ctx.exception))
+        # Платформо-независимо: имя файла и явная диагностика (на Windows
+        # разделители путей — backslash, полный путь в сообщение не сверяем).
+        self.assertIn("не найден", str(ctx.exception))
+        self.assertIn("CHANGELOG.md", str(ctx.exception))
 
     def test_missing_handoff_section_fails_with_hint(self):
         module = sys.modules[__name__]
         module.HANDOFF = pathlib.Path("/nonexistent/HANDOFF.md")
         with self.assertRaises(AssertionError) as ctx:
             handoff_actual_status_text()
-        self.assertIn("/nonexistent/HANDOFF.md", str(ctx.exception))
+        # Платформо-независимо: имя файла в диагностике (путь на Windows
+        # содержит backslash, полный путь не сверяем).
+        self.assertIn("HANDOFF.md", str(ctx.exception))
 
 
 if __name__ == "__main__":
