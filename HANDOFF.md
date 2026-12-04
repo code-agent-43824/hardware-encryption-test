@@ -3,7 +3,7 @@
 ## Актуальный статус (обновлено 2026-12-03)
 
 На момент этого обновления HEAD — `bd53428` (refactor: единый владелец
-RetryBufferSlot для retry-буферов encrypt_file/sign_file). Юнит-тестов: 226 —
+RetryBufferSlot для retry-буферов encrypt_file/sign_file). Юнит-тестов: 229 —
 workflow запускает их на каждой из четырёх платформ перед сборкой, затем
 независимые раннеры проверяют бинарники на portable SoftHSMv2 в профиле
 fake Rutoken.
