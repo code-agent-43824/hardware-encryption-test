@@ -1894,23 +1894,31 @@ def sign_file(session, funcs, slot_id):
                 print(f"Самопроверка подписи не выполнена: {error}", file=sys.stderr)
             raise SelfCheckError(f"Самопроверка подписи не выполнена: {error}") from error
 
-        print_pair("Подпись выполнена ключом", pair)
-        print(f"Алгоритм подписи: {pair_algorithm_name(pair.get('algorithm'))}")
-        print(f"Режим хеширования: {hash_mode_name}")
-        print(f"Файл: {file_path}")
-        print(f"Размер данных: {file_size} байт")
-        print(f"Количество подписаний: {count}")
-        print(f"Размер последней подписи: {last_signature_length} байт")
-        print("Самопроверка подписи: успешно")
-        print_benchmark_metrics(metrics, warmup_count, warmup_elapsed, setup_elapsed, "механизм и буферы")
-        print("Подпись (Base64):")
-        for line in textwrap.wrap(signature_base64, 64):
-            print(line)
-
-
     finally:
         for buffer in sensitive_buffers:
             ctypes.memset(buffer, 0, len(buffer))
+
+    # Пользовательский вывод выполняется ПОСЛЕ finally: все sensitive-буферы
+    # (открытый текст файла, подпись, retry-буферы) уже затёрты, поэтому
+    # исключение в блоке вывода (BrokenPipeError при '| head',
+    # UnicodeEncodeError, KeyboardInterrupt) обрабатывается, когда
+    # чувствительные данные больше не присутствуют в памяти. Тот же контракт
+    # «печать после затирания», что уже реализован в encrypt_file; прежнее
+    # расположение печатей внутри try до finally было зеркальным
+    # расхождением функций — источником дефектов серии 2c45d37/a989316.
+    print_pair("Подпись выполнена ключом", pair)
+    print(f"Алгоритм подписи: {pair_algorithm_name(pair.get('algorithm'))}")
+    print(f"Режим хеширования: {hash_mode_name}")
+    print(f"Файл: {file_path}")
+    print(f"Размер данных: {file_size} байт")
+    print(f"Количество подписаний: {count}")
+    print(f"Размер последней подписи: {last_signature_length} байт")
+    print("Самопроверка подписи: успешно")
+    print_benchmark_metrics(metrics, warmup_count, warmup_elapsed, setup_elapsed, "механизм и буферы")
+    print("Подпись (Base64):")
+    for line in textwrap.wrap(signature_base64, 64):
+        print(line)
+
 
 def show_menu():
     print()
