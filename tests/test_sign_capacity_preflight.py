@@ -27,6 +27,18 @@ from unittest import mock
 import app
 from test_file_input_errors import _to_int, sign_pair_funcs, ulong_bytes
 
+# Реальный open, захваченный до патча builtins.open: tracking_open вызывает
+# именно его — вызов open() внутри трекера при патченом builtins.open дал бы
+# бесконечную рекурсию, как только до открытия файла дошло бы выполнение.
+_real_open = open
+
+# «Абсурдное» значение в битах: ёмкость (MAX_RETRY_OUTPUT_BYTES + 1) байт
+# больше лимита. Помещается только в 64-битный CK_ULONG (Linux/macOS); на
+# Windows CK_ULONG = c_ulong 32-битный, модуль физически не может сообщить
+# такое значение — ветка недостижима, тест пропускается (конвенция
+# test_signature_capacity_validation).
+HUGE_MODULUS_BITS = (app.MAX_RETRY_OUTPUT_BYTES + 1) * 8
+
 
 def with_modulus_bits(funcs, bits):
     """Add a CKA_MODULUS_BITS attribute for both key handles of the fake."""
@@ -68,6 +80,10 @@ class SignCapacityPreflightTests(unittest.TestCase):
                 error = exc
         return out.getvalue(), err.getvalue(), error
 
+    @unittest.skipIf(
+        ctypes.sizeof(app.CK_ULONG) < 8,
+        "32-битный CK_ULONG не позволяет модулю сообщить ёмкость выше порога",
+    )
     def test_absurd_modulus_bits_raises_before_file_read(self):
         # Negative case: capacity = modulus_bits // 8 exceeds
         # MAX_RETRY_OUTPUT_BYTES. The error must be raised BEFORE the input
@@ -78,10 +94,10 @@ class SignCapacityPreflightTests(unittest.TestCase):
 
         def tracking_open(*args, **kwargs):
             opened.append(args)
-            return open(*args, **kwargs)
+            return _real_open(*args, **kwargs)
 
         funcs = sign_pair_funcs([("ok", b"S" * 256)], calls, verify_out)
-        absurd_bits = (app.MAX_RETRY_OUTPUT_BYTES + 1) * 8
+        absurd_bits = HUGE_MODULUS_BITS
         with_modulus_bits(funcs, absurd_bits)
 
         with mock.patch("builtins.open", tracking_open):
@@ -127,7 +143,7 @@ class SignCapacityPreflightTests(unittest.TestCase):
         calls = []
         verify_out = []
         funcs = sign_pair_funcs([("ok", b"S" * 256)], calls, verify_out)
-        with_modulus_bits(funcs, (app.MAX_RETRY_OUTPUT_BYTES + 1) * 8)
+        with_modulus_bits(funcs, 7)
 
         destroy_calls = []
         funcs["C_DestroyObject"] = lambda *a: destroy_calls.append(a) or app.CKR_OK
