@@ -14,8 +14,9 @@ CKR_BUFFER_TOO_SMALL and cannot catch this.
 
 Normal flows are unaffected: a sane modulus (e.g. 2048 bits) still resolves
 to capacity 256 and a full warmup + measured + retry + self-check sequence
-succeeds. On rejection the caller's finally still wipes the already-read
-plaintext buffer, so nothing sensitive stays in memory.
+succeeds. On rejection the input file is never opened: the capacity check
+runs BEFORE read_file_into_wipeable_buffer, so no plaintext buffer exists at
+all (nothing sensitive enters memory; there is nothing to wipe in a finally).
 
 Platform note: with a 32-bit CK_ULONG (Windows) a module cannot report a
 modulus above 2^32-1 bits, so the maximum reachable capacity is ~2^29 bytes,
@@ -102,8 +103,8 @@ class SignatureCapacityValidationTests(unittest.TestCase):
         self.assertIn(str(HUGE_MODULUS_BITS), str(ctx.exception))
         # Ошибка должна произойти ДО любых C_Sign вызовов и аллокаций.
         self.assertEqual(calls, [])
-        # Уже прочитанный открытый текст затёрт в finally: ничего не течёт.
-        self.assertIn(len(self.payload), [size for _, size in memsets])
+        # Префлайт до чтения файла: открытый текст вообще не попадает в память.
+        self.assertNotIn(len(self.payload), [size for _, size in memsets])
 
     def test_sign_rejects_zero_capacity_modulus(self):
         # Модуль сообщает 4 бита: ёмкость 0 байт противоречит смыслу RSA-подписи,
@@ -115,7 +116,8 @@ class SignatureCapacityValidationTests(unittest.TestCase):
             run_sign_file(self.file_path, 1, 1, funcs, memsets)
         self.assertIn("ёмкость буфера 0", str(ctx.exception))
         self.assertEqual(calls, [])
-        self.assertIn(len(self.payload), [size for _, size in memsets])
+        # Префлайт до чтения файла: открытый текст вообще не попадает в память.
+        self.assertNotIn(len(self.payload), [size for _, size in memsets])
 
     def test_sign_sane_modulus_full_sequence_with_retry(self):
         # Нормальный поток не затронут: 2048 бит -> ёмкость 256, полная

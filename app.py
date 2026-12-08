@@ -1759,6 +1759,13 @@ def sign_file(session, funcs, slot_id):
             f"Токен не поддерживает механизм подписи 0x{sign_mechanism_type:08X} "
             f"для {algorithm_info['name']}"
         )
+    # Ёмкость буфера подписи берётся из недоверенного атрибута CKA_MODULUS_BITS:
+    # валидируем её здесь, ДО чтения файла и аллокации буферов (тот же
+    # префлайт-контракт, что у проверки механизма выше) — иначе при
+    # некорректном размере модуля пользователь получал бы
+    # InvalidModuleLengthError посреди benchmark, когда открытый текст уже
+    # прочитан в чувствительный буфер.
+    signature_capacity = signature_buffer_length(session, funcs, pair)
 
     # Читаем файл сразу в затираемый ctypes-буфер: обычные bytes нельзя
     # обнулить, и открытый текст оставался бы в heap до GC.
@@ -1774,7 +1781,6 @@ def sign_file(session, funcs, slot_id):
         data_pointer = ctypes.cast(data_buffer, CK_BYTE_PTR)
         data_size = CK_ULONG(file_size)
         mechanism, mechanism_keepalive, hash_mode_name = signing_mechanism_for_pair(pair)
-        signature_capacity = signature_buffer_length(session, funcs, pair)
         signature = (CK_BYTE * signature_capacity)()
         sensitive_buffers.append(signature)
         signature_pointer = ctypes.cast(signature, CK_BYTE_PTR)
