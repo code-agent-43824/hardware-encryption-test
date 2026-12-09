@@ -1551,7 +1551,15 @@ def encrypt_file(session, funcs, slot_id):
                 operation,
             )
             if output_buffer is not encrypted_buffer:
-                ctypes.memset(output_buffer, 0, len(output_buffer))
+                # Retry-буфер регистрируется в sensitive_buffers ДО затирания
+                # (adopt + немедленный release, единый путь RetryBufferSlot):
+                # исключение между возвратом encrypt_with_generated_key и
+                # memset (например, KeyboardInterrupt во время прогрева)
+                # оставляло бы шифротекст незатёртым и вне контроля finally —
+                # тот же контракт «регистрация сразу после получения», что
+                # у измеряемых операций.
+                retry_slot.adopt(output_buffer)
+                retry_slot.release()
         warmup_elapsed = time.perf_counter() - warmup_started
 
         operation_times = []
@@ -1788,6 +1796,7 @@ def sign_file(session, funcs, slot_id):
         setup_elapsed = time.perf_counter() - setup_started
 
         warmup_started = time.perf_counter()
+        retry_slot = RetryBufferSlot(sensitive_buffers)
         for output_length in output_lengths[:warmup_count]:
             _, _, retry_buffer = sign_once(
                 session,
@@ -1801,7 +1810,15 @@ def sign_file(session, funcs, slot_id):
             )
             if retry_buffer is not None:
                 # Подпись из прогрева не используется, буфер сразу затираем.
-                ctypes.memset(retry_buffer, 0, len(retry_buffer))
+                # Регистрация в sensitive_buffers ДО затирания (adopt +
+                # немедленный release, единый путь RetryBufferSlot):
+                # исключение между возвратом sign_once и memset (например,
+                # KeyboardInterrupt во время прогрева) оставляло бы подпись
+                # незатёртой и вне контроля finally — тот же контракт
+                # «регистрация сразу после получения», что у измеряемых
+                # операций.
+                retry_slot.adopt(retry_buffer)
+                retry_slot.release()
         warmup_elapsed = time.perf_counter() - warmup_started
 
         operation_times = []
@@ -1811,7 +1828,6 @@ def sign_file(session, funcs, slot_id):
         total_started = time.perf_counter()
         last_signature_length = 0
         last_signature_source = signature
-        retry_slot = RetryBufferSlot(sensitive_buffers)
         for output_length in measured_output_lengths:
             # Предыдущий retry-буфер затирается ДО запуска новой операции
             # (единый путь RetryBufferSlot.release): иначе при ошибке или
