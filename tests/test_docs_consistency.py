@@ -41,6 +41,67 @@ REQUIRED_CHANGELOG_TOP_MENTIONS = (
 
 STALE_VERSION = "v2.12"
 
+APP_MODULE_PATH = REPO_ROOT / "app.py"
+README = REPO_ROOT / "README.md"
+
+_app_module = None
+
+
+def app_module():
+    """Загружает app.py с явной диагностикой, если файл отсутствует."""
+    global _app_module
+    if _app_module is None:
+        if not APP_MODULE_PATH.is_file():
+            raise AssertionError(f"app.py не найден: {APP_MODULE_PATH}")
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("app_under_docs_test", APP_MODULE_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _app_module = module
+    return _app_module
+
+
+def readme_text():
+    if not README.is_file():
+        raise AssertionError(f"README.md не найден: {README}")
+    text = README.read_text(encoding="utf-8")
+    if not text.strip():
+        raise AssertionError(f"README.md пуст: {README}")
+    return text
+
+
+def changelog_top_version():
+    """Возвращает версию верхней записи CHANGELOG ('vX.Y')."""
+    text = changelog_text()
+    match = re.search(r"^## (v\d+\.\d+)", text, flags=re.MULTILINE)
+    if match is None:
+        raise AssertionError("CHANGELOG.md не содержит ни одной записи '## версия'")
+    return match.group(1)
+
+
+def assert_versions_in_sync(readme=None):
+    """APP_VERSION и README.md должны называть ту же версию, что и верх CHANGELOG.
+
+    Дрейф версий (found in the v2.13 review, APP_VERSION оставался v2.12, когда
+    серия упрочнения v2.13 уже была в коде и CHANGELOG) означает, что
+    security-инструмент печатает в баннере устаревшую версию: пользователь
+    и аудитор не могут сопоставить поведение сборки с CHANGELOG.
+    """
+    top = changelog_top_version()
+    version = app_module().APP_VERSION
+    if version != top:
+        raise AssertionError(
+            f"APP_VERSION ({version}) не совпадает с верхней записью CHANGELOG ({top}): "
+            "константа версии в app.py отстала от документированной серии изменений"
+        )
+    if readme is None:
+        readme = readme_text()
+    if top not in readme:
+        raise AssertionError(
+            f"README.md не упоминает текущую версию {top}: описание в README отстало от CHANGELOG"
+        )
+
 
 def changelog_text():
     if not CHANGELOG.is_file():
@@ -109,6 +170,49 @@ class ChangelogDocumentsPostV212SecuritySeriesTests(unittest.TestCase):
                     "верхняя запись CHANGELOG не документирует механизм "
                     "{0} из серии правок после {1}".format(mention, STALE_VERSION),
                 )
+
+
+class AppVersionConsistencyTests(unittest.TestCase):
+    """APP_VERSION/README.md не должны отставать от верхней записи CHANGELOG."""
+
+    def test_versions_in_sync(self):
+        # Позитивный кейс: app.py, README.md и верх CHANGELOG называют одну версию.
+        assert_versions_in_sync()
+
+    def test_stale_app_version_is_detected(self):
+        # Негативный кейс: константа версии отстала — диагностика называет
+        # APP_VERSION и обе версии (дрейф, найденный в v2.13: APP_VERSION=v2.12
+        # при верхе CHANGELOG v2.13).
+        module = app_module()
+        original = module.APP_VERSION
+        module.APP_VERSION = "v2.0"
+        try:
+            with self.assertRaises(AssertionError) as ctx:
+                assert_versions_in_sync()
+        finally:
+            module.APP_VERSION = original
+        self.assertIn("APP_VERSION", str(ctx.exception))
+        self.assertIn("v2.0", str(ctx.exception))
+
+    def test_stale_readme_is_detected(self):
+        # Негативный кейс: README не упоминает текущую версию.
+        with self.assertRaises(AssertionError) as ctx:
+            assert_versions_in_sync(readme="Устаревшее описание без версии")
+        self.assertIn("README.md", str(ctx.exception))
+
+    def test_missing_app_module_fails_with_path(self):
+        # Негативный кейс: отсутствие app.py даёт явную ошибку с путём.
+        module = sys.modules[__name__]
+        saved_path, saved_cache = module.APP_MODULE_PATH, module._app_module
+        module.APP_MODULE_PATH = pathlib.Path("/nonexistent/app.py")
+        module._app_module = None
+        try:
+            with self.assertRaises(AssertionError) as ctx:
+                app_module()
+        finally:
+            module.APP_MODULE_PATH, module._app_module = saved_path, saved_cache
+        self.assertIn("не найден", str(ctx.exception))
+        self.assertIn("app.py", str(ctx.exception))
 
 
 class HandoffActualStatusTests(unittest.TestCase):
