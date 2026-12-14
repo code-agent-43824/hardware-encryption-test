@@ -1856,17 +1856,23 @@ def sign_file(session, funcs, slot_id):
             # подписи: без проверки пустая подпись ушла бы в C_Verify, а сбой
             # модуля маскировался бы под рядовый провал самопроверки — тот же
             # контракт «0 или завышенная длина до использования», что и в
-            # sign_once/signature_buffer_length.
-            signature_capacity = len(retry_buffer) if retry_buffer is not None else len(signature)
+            # sign_once/signature_buffer_length. Ёмкость буфера, принявшего
+            # подпись в ЭТОЙ итерации (главный буфер или retry-буфер),
+            # получает отдельное имя effective_capacity: перезапись
+            # signature_capacity затеняла бы префлайт-валидированную ёмкость
+            # главного буфера, и любая будущая правка, читающая её после
+            # цикла, молча получала бы значение последней итерации (класс
+            # зеркальных расхождений 2c45d37/a989316).
+            effective_capacity = len(retry_buffer) if retry_buffer is not None else len(signature)
             if signature_length == 0:
                 raise InvalidModuleLengthError(
                     f"Модуль вернул некорректную длину подписи: 0 "
-                    f"(ёмкость буфера {signature_capacity})"
+                    f"(ёмкость буфера {effective_capacity})"
                 )
-            if signature_length > signature_capacity:
+            if signature_length > effective_capacity:
                 raise InvalidModuleLengthError(
                     f"Модуль вернул некорректную длину подписи: "
-                    f"{signature_length} > ёмкости буфера {signature_capacity}"
+                    f"{signature_length} > ёмкости буфера {effective_capacity}"
                 )
             # Результат каждой измеряемой операции заменяет предыдущий:
             # иначе после итерации с retry (CKR_BUFFER_TOO_SMALL) и следующей
