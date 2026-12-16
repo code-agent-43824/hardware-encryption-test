@@ -73,7 +73,8 @@ class ChoosePairContractTests(unittest.TestCase):
         for raw_inputs, expected_index in cases:
             with self.subTest(inputs=raw_inputs):
                 seq = iter(raw_inputs)
-                with mock.patch("builtins.input", lambda *a: next(seq)):
+                with mock.patch("builtins.input", lambda *a: next(seq)), \
+                     redirect_stdout(io.StringIO()):
                     pair = app.choose_pair(self.PAIRS)
                 self.assertIsNotNone(pair)
                 self.assertIs(pair, self.PAIRS[expected_index])
