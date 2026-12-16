@@ -1742,8 +1742,6 @@ def sign_file(session, funcs, slot_id):
         print("Пары не найдены")
         return
     pair = choose_pair(pairs, prompt="Какой парой подписать? [0]: ")
-    if not pair:
-        return
     private_key = pair.get("private")
     if not private_key:
         print("У найденной пары нет приватного ключа")
