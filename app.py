@@ -1907,11 +1907,13 @@ def sign_file(session, funcs, slot_id):
         # В b64encode передаём затираемый буфер напрямую (ctypes-массивы
         # поддерживают buffer-протокол): явная bytes(...)-обёртка создавала бы
         # вторую полную незатираемую копию подписи в heap.
-        signature_base64 = (
-            base64.b64encode(last_signature_bytes).decode("ascii")
-            if last_signature_length
-            else ""
-        )
+        # last_signature_length не может быть 0: guard «некорректная длина
+        # подписи: 0» в измеряемом цикле отвергает нулевую длину до этой
+        # точки, а пустой список измеряемых операций отвергается отдельным
+        # guard'ом. Прежняя условная ветка `else ""` была недостижима
+        # (принципиально непокрываема red-check'ом) и удалена по контракту
+        # серии (прецеденты a111f43/71298c5).
+        signature_base64 = base64.b64encode(last_signature_bytes).decode("ascii")
         try:
             verify_signature(session, funcs, pair, data_buffer, file_size, last_signature_bytes)
         except InvalidModuleLengthError:
