@@ -1522,9 +1522,6 @@ def encrypt_file(session, funcs, slot_id):
     data_pointer = ctypes.cast(data_buffer, CK_BYTE_PTR)
     data_size = CK_ULONG(file_size)
     key_handle = None
-    last_params = b""
-    last_output_length = 0
-    last_output_preview_base64 = ""
     retry_slot = RetryBufferSlot(sensitive_buffers)
 
     try:
@@ -1829,8 +1826,6 @@ def sign_file(session, funcs, slot_id):
         if not measured_output_lengths:
             raise PKCS11Error("Нет ни одной операции подписания: количество и прогрев должны быть больше 0")
         total_started = time.perf_counter()
-        last_signature_length = 0
-        last_signature_source = signature
         for output_length in measured_output_lengths:
             # Предыдущий retry-буфер затирается ДО запуска новой операции
             # (единый путь RetryBufferSlot.release): иначе при ошибке или
