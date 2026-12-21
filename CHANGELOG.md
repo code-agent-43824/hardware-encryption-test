@@ -2,6 +2,10 @@
 
 ## v2.13 — 2026-12-03
 
+- Удалена мёртвая повторная инициализация `signature = None` внутри ветки in-place
+  в `verify_signature` (переменная гарантированно None — инициализация перед try);
+  закреплено исходниковым red-check-тестом (tests/test_verify_dead_init.py),
+  поведение не изменилось.
 - Удалены мёртвые инициализации переменных результата перед гарантированно
   непустым измеряемым циклом (`last_signature_length`/`last_signature_source`
   в `sign_file`, `last_params`/`last_output_length`/`last_output_preview_base64`

@@ -1431,7 +1431,10 @@ def verify_signature(session, funcs, pair, data_buffer, data_size, signature_byt
             # (sign_file передаёт last_signature_bytes): проверяем на месте,
             # без второй копии в heap. Исходный буфер не затираем — он
             # принадлежит вызывающему коду и очищается в его finally.
-            signature = None
+            # Повторное `signature = None` здесь удалено (v2.13): переменная
+            # гарантированно None (инициализация перед try), мёртвое
+            # присваивание маскировало бы ошибку будущей правки вместо
+            # громкого UnboundLocalError (прецедент 223a528).
             verify_buffer = signature_bytes
         else:
             signature = (CK_BYTE * len(signature_bytes)).from_buffer_copy(signature_bytes)
