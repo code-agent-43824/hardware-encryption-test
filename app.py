@@ -1522,13 +1522,21 @@ def encrypt_file(session, funcs, slot_id):
         print(f"Не удалось прочитать файл: {error}")
         return
     sensitive_buffers.append(data_buffer)
-    data_pointer = ctypes.cast(data_buffer, CK_BYTE_PTR)
-    data_size = CK_ULONG(file_size)
+    # key_handle инициализируется до try: finally обязан видеть его (None,
+    # если генерация ключа ещё не начиналась) даже при отказе первой же
+    # строки внутри try.
     key_handle = None
-    retry_slot = RetryBufferSlot(sensitive_buffers)
 
     try:
+        # От регистрации data_buffer в sensitive_buffers (см. выше) зона
+        # finally уже активна: cast/CK_ULONG/RetryBufferSlot перенесены
+        # внутрь try — исключение между append и try оставляло бы открытый
+        # текст незатёртым и вне контроля finally (зеркальное расхождение
+        # с sign_file, где эти строки уже внутри try).
         setup_started = time.perf_counter()
+        data_pointer = ctypes.cast(data_buffer, CK_BYTE_PTR)
+        data_size = CK_ULONG(file_size)
+        retry_slot = RetryBufferSlot(sensitive_buffers)
         encrypted_buffer = (CK_BYTE * (file_size + MAX_CIPHERTEXT_OVERHEAD))()
         sensitive_buffers.append(encrypted_buffer)
         key_handle = generate_secret_key(session, funcs, algorithm, mode_info)

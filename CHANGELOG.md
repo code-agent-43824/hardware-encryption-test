@@ -2,6 +2,15 @@
 
 ## v2.13 — 2026-12-03
 
+- В `encrypt_file` операции между регистрацией буфера открытого текста в
+  `sensitive_buffers` и входом в `try` (`ctypes.cast`, `CK_ULONG`,
+  `RetryBufferSlot`) перенесены внутрь `try`: исключение в pre-try зазоре
+  оставляло открытый текст незатёртым и вне контроля `finally` (зеркальное
+  расхождение с `sign_file`, где эти строки всегда были внутри `try`).
+  `key_handle` оставлен до `try` — `finally` обязан видеть `None` при отказе
+  первой же строки. Закреплено поведенческой red-check-регрессией
+  (tests/test_encrypt_pretry_wipe.py): отказ `CK_ULONG`/`ctypes.cast` и
+  многошаговая последовательность из двух подряд отказов.
 - Удалена мёртвая повторная инициализация `signature = None` внутри ветки in-place
   в `verify_signature` (переменная гарантированно None — инициализация перед try);
   закреплено исходниковым red-check-тестом (tests/test_verify_dead_init.py),
