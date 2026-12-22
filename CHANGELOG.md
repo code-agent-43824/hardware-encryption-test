@@ -2,6 +2,12 @@
 
 ## v2.13 — 2026-12-03
 
+- Закреплены red-check-регрессией две остававшиеся непокрытыми защитные ветки
+  префлайта ёмкости подписи `signature_buffer_length` (обслуживает `sign_file`):
+  отказ при неподдерживаемом типе ключа (PKCS11Error без обращений к токену)
+  и fallback на табличную ёмкость при CKK_RSA-паре без handle (ноль вызовов
+  C_GetAttributeValue); негативные кейсы и многошаговая последовательность
+  с точным учётом вызовов (tests/test_signature_capacity_guards.py).
 - В `encrypt_file` операции между регистрацией буфера открытого текста в
   `sensitive_buffers` и входом в `try` (`ctypes.cast`, `CK_ULONG`,
   `RetryBufferSlot`) перенесены внутрь `try`: исключение в pre-try зазоре
