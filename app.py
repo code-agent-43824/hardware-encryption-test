@@ -1518,7 +1518,15 @@ def encrypt_file(session, funcs, slot_id):
     sensitive_buffers = []
     try:
         data_buffer, file_size = read_file_into_wipeable_buffer(file_path)
-    except (OSError, PKCS11Error) as error:
+    except (OSError, PKCS11Error, MemoryError) as error:
+        # MemoryError: аллокация (CK_BYTE * file_size)() внутри хелпера может
+        # не удаться и при размере в пределах MAX_INPUT_FILE_BYTES (фрагментация,
+        # контейнерные лимиты). Без перехвата пользователь получал бы сырой
+        # traceback через generic-обработчик run_menu вместо диагностируемого
+        # сообщения — тот же контракт «диагностируемая ошибка вместо
+        # MemoryError», что уже закрыт для недоверенных размеров (v2.12).
+        # Чувствительных данных при этом отказе в памяти нет: буфер не создан,
+        # а при отказе чтения хелпер затирает его сам. Зеркально sign_file.
         print(f"Не удалось прочитать файл: {error}")
         return
     sensitive_buffers.append(data_buffer)
@@ -1791,7 +1799,15 @@ def sign_file(session, funcs, slot_id):
     sensitive_buffers = []
     try:
         data_buffer, file_size = read_file_into_wipeable_buffer(file_path)
-    except (OSError, PKCS11Error) as error:
+    except (OSError, PKCS11Error, MemoryError) as error:
+        # MemoryError: аллокация (CK_BYTE * file_size)() внутри хелпера может
+        # не удаться и при размере в пределах MAX_INPUT_FILE_BYTES (фрагментация,
+        # контейнерные лимиты). Без перехвата пользователь получал бы сырой
+        # traceback через generic-обработчик run_menu вместо диагностируемого
+        # сообщения — тот же контракт «диагностируемая ошибка вместо
+        # MemoryError», что уже закрыт для недоверенных размеров (v2.12).
+        # Чувствительных данных при этом отказе в памяти нет: буфер не создан,
+        # а при отказе чтения хелпер затирает его сам. Зеркально encrypt_file.
         print(f"Не удалось прочитать файл: {error}")
         return
     sensitive_buffers.append(data_buffer)
