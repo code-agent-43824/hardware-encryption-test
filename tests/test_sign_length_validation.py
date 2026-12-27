@@ -1,19 +1,4 @@
-"""Regression tests: sign_file must not trust the ulSignatureLen reported by
-the (untrusted) PKCS#11 module.
-
-Contract:
-- If the module returns CKR_OK with a signature length greater than the
-  capacity of the buffer that actually received the signature (the main
-  signature buffer, or the CKR_BUFFER_TOO_SMALL retry buffer), sign_file must
-  raise InvalidModuleLengthError with a diagnostic message BEFORE any memmove copy or
-  C_Verify call: otherwise ctypes.memmove reads past the end of the signature
-  buffer (heap over-read) and C_Verify is invoked with an oversized length,
-  causing a native out-of-bounds read inside the module.
-- The retry buffer must be wiped even when the length check fails (finally).
-- Normal flows are unaffected: a length equal to the buffer capacity is valid,
-  multi-operation sequences with retries keep working and the last measured
-  signature is verified and printed.
-"""
+"""Lengths and cleanup for warmup, measured and retried signatures."""
 import base64
 import ctypes
 import io
@@ -27,22 +12,6 @@ import app
 from test_file_input_errors import _to_int, sign_pair_funcs
 
 
-def inflate_sign_lengths(base_funcs, extra):
-    """Wrap C_Sign so every successful call reports a length inflated by
-    `extra` bytes (simulating a faulty or hostile module)."""
-    orig_sign = base_funcs["C_Sign"]
-
-    def inflating_sign(session, data, size, output, output_length):
-        rv = orig_sign(session, data, size, output, output_length)
-        if rv == app.CKR_OK:
-            ol = ctypes.cast(output_length, ctypes.POINTER(app.CK_ULONG))
-            ol[0] = app.CK_ULONG(_to_int(ol[0]) + extra)
-        return rv
-
-    base_funcs["C_Sign"] = inflating_sign
-    return base_funcs
-
-
 class SignLengthValidationTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -52,14 +21,11 @@ class SignLengthValidationTests(unittest.TestCase):
     def tearDown(self):
         self.tmpdir.cleanup()
 
-    def run_sign_file(self, warmup_count, count, sign_steps, wrap=None):
-        """Run sign_file with the shared fake. Returns (verify_out, memsets,
-        output, stderr, error)."""
+    def run_sign_file(self, warmup_count, count, sign_steps, *, init_result=app.CKR_OK):
         calls = []
         verify_out = []
         funcs = sign_pair_funcs(sign_steps, calls, verify_out)
-        if wrap is not None:
-            wrap(funcs)
+        funcs["C_SignInit"] = lambda *_: init_result
 
         orig_memset = ctypes.memset
         memsets = []
@@ -80,74 +46,56 @@ class SignLengthValidationTests(unittest.TestCase):
                 app.sign_file(1, funcs, 1)
             except app.PKCS11Error as exc:
                 error = exc
-        return verify_out, memsets, out.getvalue(), err.getvalue(), error
+        return calls, verify_out, memsets, out.getvalue(), error
 
-    def test_inflated_length_no_retry_raises_before_verify(self):
-        # RSA capacity is 256; every successful sign reports 256 + 16. The
-        # first measured operation must fail with a diagnostic PKCS11Error,
-        # C_Verify must not be called and the signature/data buffers wiped.
-        steps = [("ok", b"A" * 256), ("ok", b"B" * 256)]
-        verify_out, memsets, output, err, error = self.run_sign_file(
-            1, 1, steps, wrap=lambda f: inflate_sign_lengths(f, 16),
-        )
-        self.assertIsInstance(error, app.InvalidModuleLengthError)
-        self.assertNotIsInstance(error, app.SelfCheckError)
-        self.assertIn("некорректную длину подписи", str(error))
-        self.assertIn("272", str(error))
-        self.assertEqual(verify_out, [], "C_Verify must not be called")
-        # data buffer (140) and signature buffer (256) wiped in finally
-        self.assertIn(140, memsets)
-        self.assertIn(256, memsets)
-
-    def test_inflated_length_on_retry_buffer_raises_and_wipes_retry(self):
-        # Warmup is fine; the measured operation retries into a 300-byte
-        # buffer, then reports 300 + 16. The retry buffer must be wiped even
-        # though the length check fails.
-        steps = [
-            ("ok", b"W" * 256),
-            ("too_small", 300), ("ok", b"B" * 300),
+    def test_invalid_length_stops_on_the_exact_failing_call(self):
+        # The fake writes a safe payload and reports an independent length.
+        good = ("ok", b"A" * 256)
+        retry = ("too_small", 300)
+        cases = [
+            ("warmup", [], 256),
+            ("first measured", [good], 256),
+            ("last measured", [good, good], 256),
+            ("retry", [good, retry], 300),
+            ("after retry", [good, retry, ("ok", b"B" * 300)], 256),
         ]
-        verify_out, memsets, output, err, error = self.run_sign_file(
-            1, 1, steps, wrap=lambda f: inflate_sign_lengths(f, 16),
-        )
-        self.assertIsInstance(error, app.InvalidModuleLengthError)
-        self.assertNotIsInstance(error, app.SelfCheckError)
-        self.assertIn("316 > ёмкости буфера 300", str(error))
-        self.assertEqual(verify_out, [])
-        self.assertIn(300, memsets, "retry buffer must be wiped")
-        self.assertIn(140, memsets)
-        self.assertIn(256, memsets)
+        for stage, prefix, capacity in cases:
+            for length in (0, capacity + 1):
+                with self.subTest(stage=stage, length=length):
+                    steps = [*prefix, ("ok", b"X", length)]
+                    calls, verified, wiped, output, error = self.run_sign_file(1, 2, steps)
+                    self.assertIsInstance(error, app.InvalidModuleLengthError)
+                    self.assertIn(f"некорректную длину подписи: {length}", str(error))
+                    self.assertIn(str(capacity), str(error))
+                    self.assertEqual(len(calls), len(steps))
+                    self.assertEqual(verified, [])
+                    self.assertNotIn("Подпись (Base64)", output)
+                    self.assertCountEqual(wiped, [140, 256] + ([300] if retry in prefix else []))
 
-    def test_length_equal_to_capacity_still_succeeds(self):
-        # A length exactly equal to the buffer capacity is valid: the
-        # multi-operation sequence with a retry must keep working and verify
-        # the last measured signature.
+    def test_after_retry_only_last_measured_signature_is_verified_and_printed(self):
         steps = [
             ("ok", b"A" * 256),
             ("too_small", 300), ("ok", b"B" * 300),
             ("ok", b"C" * 256),
         ]
-        verify_out, memsets, output, err, error = self.run_sign_file(1, 2, steps)
+        calls, verified, wiped, output, error = self.run_sign_file(1, 2, steps)
         self.assertIsNone(error)
+        self.assertEqual(len(calls), 4)
+        self.assertCountEqual(wiped, [140, 256, 300, 256])
         self.assertIn("Самопроверка подписи: успешно", output)
-        self.assertEqual(verify_out, [b"C" * 256])
-        expected = base64.b64encode(b"C" * 256).decode("ascii")
+        self.assertIn("Размер последней подписи: 256 байт", output)
+        self.assertEqual(verified, [b"C" * 256])
         printed = output.split("Подпись (Base64):")[1]
-        self.assertEqual(printed.replace("\n", "").strip(), expected)
+        self.assertEqual(base64.b64decode(printed), verified[0])
 
-    def test_inflated_length_after_good_ops_leaves_no_unwiped_buffers(self):
-        # warmup ok, measured op1 ok, op2 inflated: everything allocated so
-        # far (data, signature, last-signature copy of op1) must be wiped and
-        # no C_Verify call must happen.
-        steps = [("ok", b"A" * 256), ("ok", b"B" * 256)]
-        verify_out, memsets, output, err, error = self.run_sign_file(
-            1, 2, steps, wrap=lambda f: inflate_sign_lengths(f, 1),
-        )
-        self.assertIsInstance(error, app.InvalidModuleLengthError)
-        self.assertIn("257", str(error))
-        self.assertEqual(verify_out, [])
-        self.assertIn(140, memsets)
-        self.assertIn(256, memsets)
+    def test_first_sign_init_failure_wipes_input_and_signature_buffers(self):
+        calls, verified, wiped, output, error = self.run_sign_file(1, 2, [], init_result=5)
+        self.assertIsInstance(error, app.PKCS11Error)
+        self.assertIn("C_SignInit", str(error))
+        self.assertEqual(calls, [])
+        self.assertEqual(verified, [])
+        self.assertNotIn("успешно", output)
+        self.assertCountEqual(wiped, [140, 256])
 
 
 if __name__ == "__main__":

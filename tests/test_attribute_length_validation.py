@@ -66,6 +66,15 @@ def make_attr_funcs(steps, call_log):
 
 
 class AttributeLengthValidationTests(unittest.TestCase):
+    def test_attribute_uses_actual_length_on_second_read(self):
+        funcs = make_attr_funcs([("size", 8), ("data", b"ID")], [])
+        self.assertEqual(app.attr_bytes(1, funcs, 7, app.CKA_ID), b"ID")
+
+    def test_attribute_rejects_larger_length_on_second_read(self):
+        funcs = make_attr_funcs([("size", 4), ("size", 5)], [])
+        with self.assertRaises(app.InvalidModuleLengthError):
+            app.attr_bytes(1, funcs, 7, app.CKA_ID)
+
     def test_hostile_size_rejected_before_allocation_and_second_call(self):
         call_log = []
         funcs = make_attr_funcs([("size", HUGE_SIZE)], call_log)

@@ -13,7 +13,7 @@ import io
 import pathlib
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 import app
@@ -144,6 +144,8 @@ class EncryptOutputContractTests(unittest.TestCase):
         # Status: only the success variant is reachable after a passed self-check.
         self.assertIn("Самопроверка расшифрованием: успешно", text)
         self.assertNotIn("не пройдена", text)
+        self.assertIn("Количество шифрований: 2", text)
+        self.assertRegex(text, r"Параметры последнего шифрования: [0-9A-F]{16}\n")
         # Preview survives the wipe: it equals the ciphertext prefix, not zeros.
         cipher_len = self.plaintext_len + 8
         self.assertIn(f"Размер последнего шифротекста: {cipher_len} байт", text)
@@ -183,7 +185,7 @@ class EncryptOutputContractTests(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(ctypes, "memset", logging_memset), \
              mock.patch("builtins.input", lambda *a: next(inputs)), \
-             redirect_stdout(out):
+             redirect_stdout(out), redirect_stderr(io.StringIO()):
             with self.assertRaises(app.SelfCheckError):
                 app.encrypt_file(1, funcs, 1)
 

@@ -1,20 +1,4 @@
-"""Regression tests: the three guard branches of encrypt_file that had no
-coverage (v2.13 review). The mirror-image branches of sign_file already had
-dedicated tests (test_sign_mechanism_support_check and friends); without the
-same coverage for encrypt_file a future refactor could silently drop:
-
-1. the stale-temporary-key cleanup in token mode (CKA_TOKEN=TRUE): temporary
-   encryption keys left by an aborted run (TEMP_KEY_LABEL_PREFIX) must be
-   destroyed before the benchmark, while user objects without the prefix
-   must stay untouched;
-2. the mechanism-support check: a token missing the key generation or
-   encryption mechanism must fail with a PKCS11Error naming the mechanism
-   BEFORE the file is read, buffers are allocated and the key is generated;
-3. the empty-measured-operations guard: if no measured operation remains
-   (defensive check — the CLI prompts cannot produce this combination), the
-   function must raise a diagnostic PKCS11Error and still destroy the
-   generated key and wipe every sensitive buffer.
-"""
+"""Temporary key cleanup and mechanism checks in token mode."""
 import ctypes
 import io
 import tempfile
@@ -25,8 +9,6 @@ from unittest import mock
 
 import app
 from test_encrypt_output_contract import _to_int, encrypt_funcs
-
-_real_memset = ctypes.memset
 
 STALE_HANDLE = 7
 USER_HANDLE = 9
@@ -39,7 +21,6 @@ class EncryptTokenModeGuardTests(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.path = Path(self.tmpdir.name) / "data.bin"
         self.path.write_bytes(b"PLAINTEXT-DATA" * 10)
-        self.plaintext_len = 140
 
     def tearDown(self):
         self.tmpdir.cleanup()
@@ -183,51 +164,6 @@ class EncryptTokenModeGuardTests(unittest.TestCase):
                 self.assertEqual(generate_calls, [])
                 self.assertEqual([c for c in calls if c[0] == "encrypt"], [])
                 self.assertEqual(destroyed, [])
-
-    def test_empty_measured_operations_guard_raises_and_cleans_up(self):
-        # Defensive branch: zero measured operations (unreachable through the
-        # CLI prompts, which enforce count >= 1). The function must raise a
-        # diagnostic error AND still run the full cleanup: the generated key
-        # is destroyed and the input buffer is wiped (no plaintext residue).
-        calls = []
-        state = {}
-        destroyed = []
-        funcs = encrypt_funcs(calls, [("ok", 0)], state)
-        self.spy_on_destroy(funcs, destroyed)
-
-        data_addrs = []
-        real_read = app.read_file_into_wipeable_buffer
-
-        def spy_read(file_path):
-            data_buffer, file_size = real_read(file_path)
-            data_addrs.append(ctypes.cast(data_buffer, ctypes.c_void_p).value)
-            return data_buffer, file_size
-
-        memsets = []
-
-        def logging_memset(addr, value, size):
-            memsets.append(ctypes.cast(addr, ctypes.c_void_p).value)
-            return _real_memset(addr, value, size)
-
-        out, err = io.StringIO(), io.StringIO()
-        input_iter = iter([str(self.path), "0", "0"])
-        with mock.patch("builtins.input", lambda *a: next(input_iter)), \
-                mock.patch.object(app, "prompt_operation_count", return_value=0), \
-                mock.patch.object(app, "prompt_warmup_count", return_value=0), \
-                mock.patch.object(app, "read_file_into_wipeable_buffer", spy_read), \
-                mock.patch.object(ctypes, "memset", logging_memset), \
-                redirect_stdout(out), redirect_stderr(err):
-            with self.assertRaises(app.PKCS11Error) as ctx:
-                app.encrypt_file(1, funcs, 1)
-
-        self.assertIn("Нет ни одной операции шифрования", str(ctx.exception))
-        # The key was generated before the guard and destroyed in finally.
-        self.assertEqual(destroyed, [1])
-        # No encryption ran and the plaintext buffer was wiped.
-        self.assertEqual([c for c in calls if c[0] == "encrypt"], [])
-        wiped = set(memsets)
-        for addr in data_addrs:
-            self.assertIn(addr, wiped, f"data buffer {addr} was never wiped")
 
 
 if __name__ == "__main__":

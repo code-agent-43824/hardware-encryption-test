@@ -1,19 +1,4 @@
-"""Regression tests: decrypt_and_check must not trust the pulPlaintextLen
-reported by the (untrusted) PKCS#11 module.
-
-Contract:
-- If the module returns CKR_OK with a plaintext length greater than the
-  capacity of the buffer that actually received the plaintext, decrypt_and_check
-  must raise PKCS11Error with a diagnostic message BEFORE comparing plaintext
-  contents: the comparison over a bogus length would mask a faulty module as a
-  generic "self-check failed" error (same invariant already enforced for
-  ulSignatureLen in sign_once and pulDigestLen in verify_signature).
-- The plaintext buffer must still be wiped when the length check fails, and the
-  caller's ciphertext copy is wiped as before (no leak of partially written
-  sensitive data on the new error path).
-- Normal flows are unaffected: a length equal to the buffer capacity is valid,
-  and a multi-step sequence of decrypt self-checks keeps working.
-"""
+"""Validate plaintext length before comparison and always wipe the buffers."""
 import ctypes
 import unittest
 

@@ -90,6 +90,19 @@ def call_find_objects(funcs, session=7, limit=32):
 
 
 class FindObjectsFinalBindingExceptionTests(unittest.TestCase):
+    def test_oversized_batch_is_rejected_and_search_is_closed(self):
+        events = []
+        funcs = find_funcs(events)
+
+        def report_too_many(session, batch, capacity, found):
+            ctypes.cast(found, ctypes.POINTER(app.CK_ULONG))[0] = len(batch) + 1
+            return app.CKR_OK
+
+        funcs["C_FindObjects"] = report_too_many
+        with self.assertRaises(app.InvalidModuleLengthError):
+            app.find_objects(7, funcs, [(0, 1)], limit=2)
+        self.assertEqual(events.count(("final", 7)), 1)
+
     def test_raising_final_on_success_path_raises_pkcs11_error(self):
         # Two-batch success sequence; the final binding raises.
         events = []

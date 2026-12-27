@@ -122,7 +122,7 @@ class SignCapacityPreflightTests(unittest.TestCase):
 
         def tracking_open(*args, **kwargs):
             opened.append(args)
-            return open(*args, **kwargs)
+            return _real_open(*args, **kwargs)
 
         funcs = sign_pair_funcs([("ok", b"S" * 256)], calls, verify_out)
         with_modulus_bits(funcs, 7)

@@ -19,6 +19,11 @@ class MechanismParameterTests(unittest.TestCase):
         params = app.build_ctr_acpkm_params(8, 32768, iv)
         self.assertEqual(params, bytes.fromhex("000080000102030405060708"))
 
+    def test_all_encryption_algorithms_provide_parameters(self):
+        for algorithm in app.ENCRYPTION_ALGORITHMS:
+            with self.subTest(algorithm=algorithm["name"]):
+                self.assertTrue(app.build_encryption_params(algorithm))
+
     def test_gost28147_uses_eight_byte_iv(self):
         algorithm = {"encrypt_mechanism": app.CKM_GOST28147, "iv_size": 8}
         with mock.patch.object(app.secrets, "token_bytes", return_value=b"\xA5" * 8):
@@ -48,6 +53,23 @@ class MechanismParameterTests(unittest.TestCase):
 
 
 class BenchmarkMetricTests(unittest.TestCase):
+    def test_invalid_operation_count_reprompts(self):
+        with mock.patch("builtins.input", side_effect=["", "0", "10001", "1"]), \
+                mock.patch("sys.stdout", new=io.StringIO()):
+            self.assertEqual(app.prompt_operation_count("подписать"), 1)
+
+    def test_invalid_counts_stop_before_reading_data_or_using_the_token(self):
+        for action in (app.sign_file, app.encrypt_file):
+            for count, warmup in ((0, 3), (-1, 0), (10001, 0), (1, -1), (1, 1001)):
+                with self.subTest(action=action.__name__, count=count, warmup=warmup), \
+                        mock.patch("builtins.input", side_effect=[__file__, "0", "0"]), \
+                        mock.patch.object(app, "prompt_operation_count", return_value=count), \
+                        mock.patch.object(app, "prompt_warmup_count", return_value=warmup), \
+                        mock.patch.object(app, "read_file_into_wipeable_buffer") as read:
+                    with self.assertRaisesRegex(app.PKCS11Error, "количество"):
+                        action(1, {}, 1)
+                    read.assert_not_called()
+
     def test_metrics_separate_pkcs11_time_from_total_wall_time(self):
         metrics = app.calculate_benchmark_metrics(
             data_size=1024 * 1024,
@@ -67,6 +89,20 @@ class BenchmarkMetricTests(unittest.TestCase):
             self.assertEqual(app.prompt_warmup_count(), app.DEFAULT_WARMUP_COUNT)
         with mock.patch("builtins.input", return_value="0"):
             self.assertEqual(app.prompt_warmup_count(), 0)
+
+
+class PairSelectionTests(unittest.TestCase):
+    def test_default_and_reprompt(self):
+        pairs = [{"id": i, "label": "K", "algorithm": app.CKK_RSA} for i in ("01", "02")]
+        for inputs, index in (([""], 0), (["0"], 0), (["1"], 1), (["bad", "-1", "2", "1"], 1)):
+            with self.subTest(inputs=inputs), mock.patch("builtins.input", side_effect=inputs), \
+                    mock.patch("sys.stdout", new=io.StringIO()):
+                self.assertIs(app.choose_pair(pairs), pairs[index])
+
+    def test_no_pairs(self):
+        with mock.patch("sys.stdout", new=io.StringIO()) as out:
+            self.assertIsNone(app.choose_pair([]))
+        self.assertIn("Пары не найдены", out.getvalue())
 
 
 class ReliabilityTests(unittest.TestCase):
@@ -274,6 +310,9 @@ class ReliabilityTests(unittest.TestCase):
         )
         self.assertEqual(signature_length, 5)
         self.assertIsNone(retry_buffer)
+
+    def test_relative_library_is_loaded_from_the_requested_directory(self):
+        self.assertEqual(app.resolve_library_path("./module.so"), Path.cwd() / "module.so")
 
     def test_macos_default_library_uses_installed_system_path(self):
         with mock.patch.object(app.platform, "system", return_value="Darwin"):

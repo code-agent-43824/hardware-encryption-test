@@ -124,6 +124,11 @@ class MechanismListCountValidationTests(unittest.TestCase):
 
 
 class TokenSlotsCountValidationTests(unittest.TestCase):
+    def test_token_removed_between_count_and_read(self):
+        fake = FakeModule(first_count=1, second_count=0)
+        with self.assertRaisesRegex(app.PKCS11Error, "Токен не найден"):
+            app.get_token_slots(fake.funcs())
+
     def test_huge_count_rejected_before_allocation(self):
         fake = FakeModule(first_count=HUGE_COUNT, second_count=0)
         with self.assertRaises(app.InvalidModuleLengthError) as ctx:

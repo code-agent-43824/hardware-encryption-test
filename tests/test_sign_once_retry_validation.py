@@ -122,9 +122,15 @@ class SignOnceRetryValidationTests(unittest.TestCase):
         self.assertEqual(ctypes.string_at(retry_buffer, 300), b"B" * 300)
         self.assertEqual(memsets, [], "valid retry buffer must not be wiped")
 
-    def test_main_path_without_retry_still_returns_raw_length(self):
-        # No retry: sign_once keeps returning the main-buffer length; the
-        # caller-side validation for that path is unchanged.
+    def test_main_buffer_length_checked_even_when_result_is_discarded(self):
+        for length in (0, self.CAPACITY + 1):
+            with self.subTest(length=length):
+                result, error, calls, memsets = self.run_sign_once([("ok", b"A", length)])
+                self.assertIsNone(result)
+                self.assertIsInstance(error, app.InvalidModuleLengthError)
+                self.assertEqual(len(calls), 1)
+
+    def test_main_path_accepts_exact_capacity(self):
         result, error, calls, memsets = self.run_sign_once([("ok", b"A" * 256)])
         self.assertIsNone(error)
         elapsed, length, retry_buffer = result

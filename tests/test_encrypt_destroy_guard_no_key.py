@@ -1,30 +1,4 @@
-"""Red-check regression: the `if key_handle:` guard in encrypt_file's finally.
-
-encrypt_file initializes key_handle = None and assigns it only after a
-successful C_GenerateKey. The finally-block must call C_DestroyObject ONLY
-when a key handle was actually obtained (PKCS#11 handle 0 is invalid, so a
-falsy handle means "no key exists"). This negative branch was previously
-uncovered by the whole suite, so losing the guard would go unnoticed:
-
-- a C_GenerateKey failure would trigger C_DestroyObject(session, None) —
-  an extra call with an invalid handle — and, because the fake rv would be
-  nonzero (or the real module's rv would be), a spurious
-  "Предупреждение при очистке после исходной ошибки" on stderr, misleading
-  the user into believing the cleanup itself failed;
-- on a broken module that reports CKR_OK with handle 0 for the whole
-  sequence (keygen + warmup + measured + self-check), the success output
-  would be replaced by PKCS11Error("C_DestroyObject(...)").
-
-Contract (covered here for every no-key path):
-- C_DestroyObject is attempted exactly 0 times when no valid key handle
-  exists;
-- every sensitive buffer allocated so far (plaintext data buffer, main
-  ciphertext buffer) is still wiped;
-- the ORIGINAL error (C_GenerateKey / C_EncryptInit) propagates unchanged;
-- no spurious cleanup warning is printed;
-- holds on multi-step sequences (keygen + encrypt attempts), not only on
-  the single-call failure.
-"""
+"""Key generation errors stop the benchmark without destroying an invalid handle."""
 import ctypes
 import io
 import pathlib
@@ -102,50 +76,19 @@ class EncryptDestroyGuardNoKeyTests(unittest.TestCase):
         self.assertNotIn("Предупреждение при очистке", err)
         self.assertNotIn("успешно", out)
 
-    def test_zero_handle_keygen_encrypt_failure_skips_destroy(self):
-        # Broken module: C_GenerateKey returns CKR_OK with invalid handle 0;
-        # the following C_EncryptInit fails. Multi-step sequence: keygen then
-        # a failed encryption attempt — still no key to destroy.
-        def zero_handle_keygen(session, mechanism, template, tlen, phandle):
-            handle = ctypes.cast(phandle, ctypes.POINTER(app.CK_OBJECT_HANDLE))
-            handle[0] = app.CK_OBJECT_HANDLE(0)
-            return app.CKR_OK
-
+    def test_zero_handle_stops_before_encryption_and_skips_destroy(self):
+        # C_GenerateKey returns CKR_OK but leaves the handle at CK_INVALID_HANDLE.
         funcs, state, memsets, logging_memset = self._make_funcs(
-            generate_key=zero_handle_keygen,
-            init_results=[app.CKR_SESSION_HANDLE_INVALID],
+            generate_key=lambda *_: app.CKR_OK,
         )
+        funcs["C_EncryptInit"] = mock.Mock(return_value=app.CKR_OK)
         error, out, err = self._run(funcs, logging_memset)
-
+        self.assertIsInstance(error, app.PKCS11Error)
+        self.assertIn("C_GenerateKey", str(error))
+        funcs["C_EncryptInit"].assert_not_called()
         self.assertEqual(state["destroys"], 0)
-        # The sequence really reached the encrypt attempt.
-        self.assertIn("C_EncryptInit", str(error))
-        self.assertNotIn("C_DestroyObject", str(error))
-        sizes = [size for _, size in memsets]
-        self.assertIn(FILE_SIZE, sizes, "plaintext data buffer was not wiped")
-        self.assertIn(CIPHERTEXT_CAPACITY, sizes, "ciphertext buffer was not wiped")
+        self.assertNotIn("успешно", out)
         self.assertNotIn("Предупреждение при очистке", err)
-
-    def test_zero_handle_broken_module_success_path_skips_destroy(self):
-        # Broken module: CKR_OK with handle 0 for the WHOLE sequence
-        # (keygen + warmup + 2 measured + decrypt self-check). The operation
-        # completes; the guard must not turn the success into a
-        # C_DestroyObject error, and no destroy attempt may happen.
-        def zero_handle_keygen(session, mechanism, template, tlen, phandle):
-            handle = ctypes.cast(phandle, ctypes.POINTER(app.CK_OBJECT_HANDLE))
-            handle[0] = app.CK_OBJECT_HANDLE(0)
-            return app.CKR_OK
-
-        funcs, state, memsets, logging_memset = self._make_funcs(
-            generate_key=zero_handle_keygen,
-        )
-        error, out, err = self._run(funcs, logging_memset)
-
-        self.assertIsNone(error)
-        self.assertEqual(state["destroys"], 0)
-        self.assertIn("Самопроверка расшифрованием: успешно", out)
-        self.assertNotIn("Предупреждение при очистке", err)
-        # All buffers wiped exactly once at teardown of the function.
         sizes = [size for _, size in memsets]
         self.assertIn(FILE_SIZE, sizes)
         self.assertIn(CIPHERTEXT_CAPACITY, sizes)

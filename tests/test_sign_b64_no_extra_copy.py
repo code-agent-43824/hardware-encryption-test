@@ -87,6 +87,7 @@ class SignFileBase64NoExtraCopyTests(unittest.TestCase):
         calls, verify_addrs, verify_data, memsets, output, err, error = self.run_sign_file(1, 2, steps)
         self.assertIsNone(error)
         self.assertIn("Самопроверка подписи: успешно", output)
+        self.assertIn("Размер последней подписи: 300 байт", output)
         expected = base64.b64encode(b"C" * 300).decode("ascii")
         printed = output.split("Подпись (Base64):")[1]
         self.assertEqual(printed.replace("\n", "").strip(), expected)

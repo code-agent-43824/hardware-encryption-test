@@ -1,32 +1,4 @@
-"""Regression tests: the guard branches of signature_buffer_length must stay
-pinned (coverage of the v2.13 review found app.py lines 1358 and 1362 with
-zero test coverage, violating the series contract "every branch is pinned by
-a red-check regression").
-
-Contract (signature_buffer_length is the preflight that sizes the MAIN
-signature buffer of sign_file BEFORE the input file is read):
-1. Unsupported key type (no KEY_TYPES entry, or an entry without
-   "signature_size") -> PKCS11Error with diagnostics and WITHOUT any token
-   access. A regression (removal of the raise, or reading CKA_MODULUS_BITS
-   before the table check) would surface as a raw TypeError/KeyError instead
-   of a diagnosable error, or issue C_GetAttributeValue for a key whose type
-   the module may not even support.
-2. CKK_RSA pair with NEITHER public NOR private handle -> the table value
-   info["signature_size"] WITHOUT C_GetAttributeValue calls. A regression
-   (calling attr_ulong on the missing handle) sends a query with a zero/None
-   handle: undefined PKCS#11 behavior on a real token instead of the
-   deterministic fallback.
-
-Resource-cleanup aspect: both guards guarantee that the preflight performs
-NO token access and allocates NOTHING — the tests pin this by asserting an
-exact, empty accounting of C_GetAttributeValue calls (any spurious call is
-a failure, so no false positives from accumulated fake state).
-
-Negative cases and sequences: the exception paths above plus a multi-call
-sequence on one shared fake module (valid pair -> handleless pair -> unknown
-algorithm -> valid pair again) with exact call accounting, proving no state
-leaks between calls and the module is not touched after a rejection.
-"""
+"""Unsupported types and missing handles must not trigger attribute reads."""
 import unittest
 from unittest import mock
 

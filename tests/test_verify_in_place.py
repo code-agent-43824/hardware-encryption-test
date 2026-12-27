@@ -103,6 +103,21 @@ class VerifySignatureInPlaceTests(unittest.TestCase):
         # The buffer passed to C_Verify cannot be the caller's bytes object.
         self.assertNotEqual(captured["sig_addr"], 0)
 
+    def test_mixed_inputs_wipe_only_the_copy(self):
+        signatures = []
+
+        def capture(_session, _data, _size, signature, _length):
+            signatures.append(signature)
+            return app.CKR_OK
+
+        funcs = make_verify_funcs()
+        funcs["C_Verify"] = capture
+        original = (app.CK_BYTE * 4)(*b"sign")
+        data = (app.CK_BYTE * 4)(*b"data")
+        for value in (original, b"copy", original):
+            app.verify_signature(1, funcs, rsa_pair(), data, 4, value)
+        self.assertEqual([bytes(sig) for sig in signatures], [b"sign", bytes(4), b"sign"])
+
     def test_unsupported_algorithm_raises_before_any_crypto_call(self):
         # Negative case: unsupported key type fails fast without touching the
         # signature buffer or calling C_VerifyInit/C_Verify.

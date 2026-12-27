@@ -1,21 +1,4 @@
-"""Regression tests: encrypt_with_generated_key must not trust the ciphertext
-length reported by the (untrusted) PKCS#11 module.
-
-Contract:
-- If the module returns CKR_OK with a ciphertext length greater than the
-  capacity of the buffer that actually received the ciphertext (both the main
-  path and the CKR_BUFFER_TOO_SMALL retry path), encrypt_with_generated_key
-  must raise PKCS11Error with a diagnostic message instead of returning a
-  bogus length: the caller would otherwise silently operate on a clamped
-  memoryview, mask the faulty module as a generic "self-check failed" error,
-  and print an impossible ciphertext size (same invariant already enforced
-  for ulSignatureLen, pulDigestLen and pulPlaintextLen).
-- On the retry path the temporary buffer must still be wiped when the length
-  check fails (no leak of partially written sensitive data).
-- Normal flows are unaffected: a length equal to the buffer capacity is valid,
-  and a multi-step sequence mixing main-path and retry-path operations keeps
-  working.
-"""
+"""Validate ciphertext lengths on initial and retry calls."""
 import ctypes
 import unittest
 

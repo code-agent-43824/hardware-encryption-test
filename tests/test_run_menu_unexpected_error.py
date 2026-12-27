@@ -6,7 +6,6 @@ menu continuity. Expected PKCS11Error handling stays clean (no traceback), and
 SelfCheckError must still propagate to main (exit code 1).
 """
 
-import ctypes
 import io
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -52,6 +51,17 @@ class RunMenuUnexpectedErrorTests(unittest.TestCase):
         self.assertIn("Ошибка: C_Sign: 0x00000005", out)
         self.assertNotIn("Traceback", err)
         self.assertNotIn("Неожиданная ошибка", out)
+
+    def test_memory_error_returns_to_menu_without_traceback(self):
+        with mock.patch.object(app, "run_with_session", side_effect=MemoryError):
+            out, err = self.run_menu_with_inputs({}, ["1", "0"])
+        self.assertIn("Недостаточно памяти", out)
+        self.assertNotIn("Traceback", err)
+
+    def test_closed_input_interrupts_the_current_session(self):
+        with mock.patch.object(app, "run_with_session", side_effect=EOFError):
+            with self.assertRaises(EOFError):
+                self.run_menu_with_inputs({}, ["1"])
 
     def test_self_check_error_still_propagates(self):
         # Negative case: SelfCheckError must reach main (exit code 1),

@@ -25,6 +25,7 @@ Contract (encrypt_file AND sign_file, mirror pair):
 """
 import ctypes
 import io
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -61,12 +62,21 @@ def run_with_reader_side_effect(action, inputs, side_effect, memsets, runs=1):
 
 class InputMemoryErrorTests(unittest.TestCase):
     def setUp(self):
-        self.tmpdir = __import__("tempfile").TemporaryDirectory()
+        self.tmpdir = tempfile.TemporaryDirectory()
         self.file_path = Path(self.tmpdir.name) / "data.bin"
         self.file_path.write_bytes(b"PLAINTEXT-DATA" * 10)
 
     def tearDown(self):
         self.tmpdir.cleanup()
+
+    def test_memory_error_without_message_explains_the_failure(self):
+        funcs, memsets = encrypt_funcs([], [], {})
+        out, _ = run_with_reader_side_effect(
+            lambda: app.encrypt_file(1, funcs, 1),
+            iter([str(self.file_path), "1", "0", "0", "0"]),
+            MemoryError(), memsets,
+        )
+        self.assertIn("недостаточно памяти", out.lower())
 
     def test_encrypt_memory_error_prints_clean_message_without_traceback(self):
         calls = []

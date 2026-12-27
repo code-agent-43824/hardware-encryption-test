@@ -36,23 +36,23 @@ def verify_archive(archive, checksums):
         raise RuntimeError(f"SHA-256 mismatch for {archive.name}")
 
 
-def input_sequence(module):
+def input_sequence(module, count, warmup):
     lines = [str(module)]
     for algorithm, key_id in enumerate(("01", "02", "03")):
         lines += ["2", DEMO_PIN, str(algorithm), key_id, f"ci-key-{key_id}"]
     lines += ["1"]  # Find all three pairs.
     for pair_index in range(3):
-        lines += ["4", DEMO_PIN, "", "1", "0", str(pair_index)]
+        lines += ["4", DEMO_PIN, "", str(count), str(warmup), str(pair_index)]
     for mode in ("0", "1"):
         for algorithm in ("0", "1", "2"):
-            lines += ["5", DEMO_PIN, "", "1", "0", mode, algorithm]
+            lines += ["5", DEMO_PIN, "", str(count), str(warmup), mode, algorithm]
     for _ in range(3):
         lines += ["3", DEMO_PIN, "0", "y"]
     lines += ["1", "0"]  # Confirm the token is empty, then exit.
     return "\n".join(lines) + "\n"
 
 
-def check_output(output):
+def check_output(output, count, warmup):
     expected = {
         "Пара создана:": 3,
         "Самопроверка подписи: успешно": 3,
@@ -61,11 +61,22 @@ def check_output(output):
         "Пары не найдены": 1,
         "CKA_TOKEN=FALSE": 3,
         "CKA_TOKEN=TRUE": 3,
+        "Алгоритм подписи: RSA-2048": 1,
+        "Алгоритм подписи: ГОСТ Р 34.10-2012(256)": 1,
+        "Алгоритм подписи: ГОСТ Р 34.10-2012(512)": 1,
+        "Алгоритм шифрования: Магма": 2,
+        "Алгоритм шифрования: Кузнечик": 2,
+        "Алгоритм шифрования: ГОСТ 28147-89": 2,
+        f"Количество подписаний: {count}\n": 3,
+        f"Количество шифрований: {count}\n": 6,
+        f"Прогрев: {warmup} операций": 9,
+        "Throughput PKCS#11 operation:": 9,
+        "Throughput total:": 9,
     }
-    for marker, count in expected.items():
+    for marker, expected_count in expected.items():
         actual = output.count(marker)
-        if actual != count:
-            raise RuntimeError(f"Expected {count} × {marker!r}, got {actual}\n{output[-8000:]}")
+        if actual != expected_count:
+            raise RuntimeError(f"Expected {expected_count} × {marker!r}, got {actual}\n{output[-8000:]}")
     for marker in ("Ошибка:", "Неожиданная ошибка:"):
         if marker in output:
             raise RuntimeError(f"Unexpected {marker!r}\n{output[-8000:]}")
@@ -111,9 +122,12 @@ def main():
         env["SOFTHSM2_CONF"] = str(config)
         run([str(util), "--init-token", "--slot", "0", "--label", "ci-token",
              "--so-pin", DEMO_PIN, "--pin", DEMO_PIN], env=env)
-        output = run([str(app)], env=env, input_text=input_sequence(module), timeout=300)
-        check_output(output)
-    print("Fake Rutoken E2E: 3 key pairs, 3 signatures, 6 encryption modes, 3 deletions passed")
+        for count, warmup in ((1, 0), (5, 3)):
+            inputs = input_sequence(module, count, warmup)
+            output = run([str(app)], env=env, input_text=inputs, timeout=300)
+            check_output(output, count, warmup)
+            print(f"Fake Rutoken E2E (warmup={warmup}, count={count}): "
+                  "3 key pairs, 3 signatures, 6 encryption modes, 3 deletions passed")
 
 
 if __name__ == "__main__":

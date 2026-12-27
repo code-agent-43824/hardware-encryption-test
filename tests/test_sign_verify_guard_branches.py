@@ -1,22 +1,4 @@
-"""Regression tests: uncovered defensive guards of sign_file/verify_signature.
-
-Per the repository's red-check regression convention (HANDOFF.md), every
-defensive branch must be pinned by a test: untested branches were the source
-of the historical defect series (2c45d37, a989316).
-
-Contracts:
-- verify_signature must reject a pair without a public key with a
-  diagnosable PKCS11Error BEFORE any C_VerifyInit/C_Verify call and before
-  allocating any buffer; with a public key present it must proceed to the
-  full single verify call sequence.
-- sign_file must return cleanly (diagnostic print, no exception, no crypto
-  call, no input-file read, nothing opened) when:
-  * no pairs are found on the token;
-  * the selected pair has no private key;
-  * the selected pair has no public key (mandatory self-check impossible).
-- Positive control: with a complete pair the full multi-operation flow
-  (warmup + measured + self-check) completes as usual.
-"""
+"""Missing keys must be diagnosed before file access and signing."""
 import ctypes
 import io
 import tempfile

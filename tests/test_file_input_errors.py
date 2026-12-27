@@ -28,7 +28,7 @@ def ulong_bytes(v):
 def sign_pair_funcs(sign_steps, calls, verify_out):
     """Minimal fake PKCS#11 for sign_file: one RSA key pair, scripted C_Sign.
 
-    sign_steps: list of ('ok', payload) / ('too_small', needed) per C_Sign call.
+    sign_steps: list of ('ok', payload[, reported_length]) / ('too_small', needed).
     calls: list that receives ('sign', buffer_addr) for every C_Sign output buffer.
     """
     attrs = {
@@ -78,8 +78,10 @@ def sign_pair_funcs(sign_steps, calls, verify_out):
             ol[0] = app.CK_ULONG(step[1])
             return app.CKR_BUFFER_TOO_SMALL
         payload = step[1]
+        if len(payload) > ol[0]:
+            raise AssertionError("Fake signature exceeds the output buffer")
         ctypes.memmove(output, payload, len(payload))
-        ol[0] = app.CK_ULONG(len(payload))
+        ol[0] = step[2] if len(step) > 2 else len(payload)
         return app.CKR_OK
 
     def verify(session, data, data_len, sig, sig_len):

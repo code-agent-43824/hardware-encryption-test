@@ -45,11 +45,9 @@ CKK_MAGMA = CK_VENDOR_PKCS11_RU_TEAM_TC26 | 0x005
 CKM_RSA_PKCS_KEY_PAIR_GEN = 0x00000000
 CKM_SHA256_RSA_PKCS = 0x00000040
 CKM_GOSTR3410_KEY_PAIR_GEN = 0x00001200
-CKM_GOSTR3410 = 0x00001201
 CKM_GOST28147_KEY_GEN = 0x00001220
 CKM_GOST28147 = 0x00001222
 CKM_GOSTR3410_512_KEY_PAIR_GEN = CK_VENDOR_PKCS11_RU_TEAM_TC26 | 0x005
-CKM_GOSTR3410_512 = CK_VENDOR_PKCS11_RU_TEAM_TC26 | 0x006
 CKM_GOSTR3410_WITH_GOSTR3411_12_256 = CK_VENDOR_PKCS11_RU_TEAM_TC26 | 0x008
 CKM_GOSTR3410_WITH_GOSTR3411_12_512 = CK_VENDOR_PKCS11_RU_TEAM_TC26 | 0x009
 CKM_GOSTR3411_12_256 = CK_VENDOR_PKCS11_RU_TEAM_TC26 | 0x012
@@ -84,6 +82,7 @@ CKR_USER_NOT_LOGGED_IN = 0x00000101
 CKR_SIGNATURE_INVALID = 0x000000C0
 
 DEFAULT_PIN = "12345678"
+MAX_OPERATION_COUNT = 10000
 DEFAULT_WARMUP_COUNT = 3
 MAX_WARMUP_COUNT = 1000
 MACOS_DEFAULT_LIBRARY_PATH = Path("/usr/local/lib/librtpkcs11ecp.dylib")
@@ -255,7 +254,7 @@ def default_library_path():
 
 def resolve_library_path(raw_path):
     if raw_path:
-        return Path(raw_path).expanduser()
+        return Path(raw_path).expanduser().absolute()
     return default_library_path()
 
 
@@ -313,29 +312,13 @@ def read_file_into_wipeable_buffer(file_path):
 
 
 def wipe_and_release(buffer, sensitive_buffers):
-    """Затирает чувствительный буфер и снимает его с учёта очистки.
-
-    Единая точка контракта «ровно одно затирание» для retry-буферов в
-    encrypt_file и sign_file: memset и remove выполняются только здесь,
-    чтобы обе функции не расходились (источник дефектов серии 2c45d37/
-    a989316). Буфер исключается из sensitive_buffers сразу после затирания:
-    finally не затирает его повторно, а память освобождается как можно раньше.
-    """
+    """Затирает временный буфер и исключает его из последующей очистки."""
     ctypes.memset(buffer, 0, len(buffer))
     sensitive_buffers.remove(buffer)
 
 
 class RetryBufferSlot:
-    """Владелец retry-буфера текущей измеряемой операции (encrypt_file/sign_file).
-
-    Единая точка шаблона жизненного цикла retry-буфера, ранее продублированного
-    в encrypt_file и sign_file с разными именами переменных (retry_buffer /
-    previous_retry_buffer): release() затирает предыдущий буфер ДО запуска
-    следующей операции и снимает его с учёта, adopt() регистрирует новый буфер
-    в sensitive_buffers сразу после получения. Расхождение копий этого шаблона
-    было источником дефектов серии 2c45d37/a989316/110e3d1: исправление
-    вносилось в одну копию и забывалось во второй.
-    """
+    """Хранит временный результат до следующей операции или выхода через finally."""
 
     def __init__(self, sensitive_buffers):
         self.buffer = None
@@ -437,14 +420,6 @@ def attr_bytes(session, funcs, obj_handle, attr_type):
         return None
     if size == 0:
         return b""
-    # Размер атрибута сообщает недоверенный модуль: отвергаем абсурдные
-    # значения ДО аллокации — тот же контракт, что для retry-буферов
-    # (encrypt_with_generated_key, sign_once) и ёмкости подписи из
-    # CKA_MODULUS_BITS (signature_buffer_length, которая сама читает атрибут
-    # через attr_bytes, поэтому её проверка ёмкости не спасает от аллокации
-    # здесь). Без проверки гигантская длина уходила в create_string_buffer
-    # и заканчивалась MemoryError/swap вместо диагностируемой ошибки
-    # недоверенного модуля (InvalidModuleLengthError, не маскируется).
     if size > MAX_RETRY_OUTPUT_BYTES:
         raise InvalidModuleLengthError(
             f"Модуль вернул некорректную длину атрибута 0x{attr_type:08X}: "
@@ -455,7 +430,16 @@ def attr_bytes(session, funcs, obj_handle, attr_type):
     template[0].ulValueLen = CK_ULONG(size)
     rv = funcs["C_GetAttributeValue"](session, obj_handle, template, CK_ULONG(1))
     rv_ok(rv, "C_GetAttributeValue(data)")
-    return bytes(buffer.raw[:size])
+    # Размер мог измениться между запросом длины и чтением значения.
+    actual = int(template[0].ulValueLen)
+    if actual == ATTR_UNAVAILABLE:
+        return None
+    if actual > size:
+        raise InvalidModuleLengthError(
+            f"Модуль вернул некорректную длину атрибута 0x{attr_type:08X}: "
+            f"{actual} > ёмкости буфера {size}"
+        )
+    return ctypes.string_at(buffer, actual)
 
 
 def attr_text(session, funcs, obj_handle, attr_type):
@@ -542,15 +526,15 @@ def prompt_non_empty(label):
 
 def prompt_operation_count(action):
     while True:
-        raw = input(f"Сколько раз {action}? [1-10000]: ").strip()
+        raw = input(f"Сколько раз {action}? [1-{MAX_OPERATION_COUNT}]: ").strip()
         try:
             count = int(raw)
         except ValueError:
             print("Введите целое число")
             continue
-        if 1 <= count <= 10000:
+        if 1 <= count <= MAX_OPERATION_COUNT:
             return count
-        print("Допустим диапазон от 1 до 10000")
+        print(f"Допустим диапазон от 1 до {MAX_OPERATION_COUNT}")
 
 
 def prompt_warmup_count():
@@ -566,6 +550,16 @@ def prompt_warmup_count():
         if 0 <= count <= MAX_WARMUP_COUNT:
             return count
         print(f"Допустим диапазон от 0 до {MAX_WARMUP_COUNT}")
+
+
+def prompt_benchmark_counts(action):
+    count = prompt_operation_count(action)
+    if not 1 <= count <= MAX_OPERATION_COUNT:
+        raise PKCS11Error(f"Недопустимое количество операций (допустимо 1–{MAX_OPERATION_COUNT})")
+    warmup = prompt_warmup_count()
+    if not 0 <= warmup <= MAX_WARMUP_COUNT:
+        raise PKCS11Error(f"Недопустимое количество операций прогрева (допустимо 0–{MAX_WARMUP_COUNT})")
+    return count, warmup
 
 
 CRYPTO_MODES = (
@@ -745,16 +739,14 @@ def find_objects(session, funcs, template_items, limit=32):
             count = int(found.value)
             if count == 0:
                 break
+            if count > batch_size:
+                raise InvalidModuleLengthError(
+                    f"C_FindObjects: количество объектов {count} > ёмкости буфера {batch_size}"
+                )
             objects.extend(batch[:count])
         return objects
     finally:
         operation_failed = sys.exc_info()[0] is not None
-        # Биндинг/обёртка funcs может бросить Python-исключение вместо
-        # возврата кода (тот же класс отказа, от которого encrypt_file
-        # защищается в своём finally, а run_with_session — при logout/
-        # close_session). Без перехвата сырое исключение заменяло бы
-        # исходную ошибку C_FindObjects и выпадало из run_menu как
-        # «неожиданная ошибка» вместо диагностируемой ошибки очистки.
         try:
             rv = funcs["C_FindObjectsFinal"](session)
             cleanup_error = PKCS11Error("C_FindObjectsFinal", rv) if rv != CKR_OK else None
@@ -897,12 +889,7 @@ def login(funcs, session):
         pin = DEFAULT_PIN
         used_default_pin = True
     pin_bytes = pin.encode("utf-8")
-    # PIN копируется в затираемый ctypes-буфер и обнуляется при любом исходе
-    # C_Login: неизменяемый bytes оставался бы в heap до GC, тогда как весь
-    # остальной чувствительный материал (файлы, шифротекст, подписи) в этом
-    # инструменте затирается. Остаточные копии (str из getpass/input, временный
-    # bytes из encode, копия в нативном модуле) неустранимы — затирание в
-    # Python остаётся best effort, как оговорено в HANDOFF.
+    # Обнуляем буфер C_Login. Копии, созданные Python и драйвером, могут сохраниться.
     pin_buffer = (CK_BYTE * len(pin_bytes)).from_buffer_copy(pin_bytes)
     try:
         rv = funcs["C_Login"](
@@ -1056,6 +1043,8 @@ def generate_secret_key(session, funcs, algorithm, mode_info):
     key_handle = CK_OBJECT_HANDLE()
     rv = funcs["C_GenerateKey"](session, ctypes.byref(mechanism), template, CK_ULONG(template_len), ctypes.byref(key_handle))
     rv_ok(rv, f"C_GenerateKey({algorithm['name']})")
+    if not key_handle:
+        raise PKCS11Error("C_GenerateKey вернул недопустимый идентификатор ключа 0")
     return key_handle
 
 
@@ -1100,6 +1089,27 @@ def prepare_encryption_operation(algorithm, params, output_capacity):
     }
 
 
+def checked_output_length(name, length, capacity, *, allow_empty=False):
+    """Проверяет длину ответа PKCS#11 до чтения данных, в том числе при прогреве."""
+    if not length and not allow_empty:
+        raise InvalidModuleLengthError(
+            f"Модуль вернул некорректную длину {name}: 0 (ёмкость буфера {capacity})"
+        )
+    if length > capacity:
+        raise InvalidModuleLengthError(
+            f"Модуль вернул некорректную длину {name}: {length} > ёмкости буфера {capacity}"
+        )
+    return length
+
+
+def allocate_retry_buffer(name, needed):
+    if not 0 < needed <= MAX_RETRY_OUTPUT_BYTES:
+        raise InvalidModuleLengthError(
+            f"Модуль вернул некорректную длину {name} для повторного вызова: {needed}"
+        )
+    return (CK_BYTE * needed)()
+
+
 def encrypt_with_generated_key(
     session,
     funcs,
@@ -1122,17 +1132,9 @@ def encrypt_with_generated_key(
         ctypes.byref(prepared_operation["output_length"]),
     )
     if rv == CKR_BUFFER_TOO_SMALL:
-        # По PKCS#11 после CKR_BUFFER_TOO_SMALL токен сообщает нужный размер,
-        # операция остаётся инициализированной — повторяем C_Encrypt с буфером нужного размера.
-        needed = int(prepared_operation["output_length"].value)
-        # Размер сообщает недоверенный модуль: отвергаем абсурдные значения
-        # (0 или больше разумного потолка) ДО аллокации, тем же классом
-        # ошибки, что и проверка длины после повторного вызова.
-        if needed == 0 or needed > MAX_RETRY_OUTPUT_BYTES:
-            raise InvalidModuleLengthError(
-                f"Модуль вернул некорректную длину шифротекста для повторного вызова: {needed}"
-            )
-        output_buffer = (CK_BYTE * needed)()
+        # Операция остаётся инициализированной, повторять C_EncryptInit не нужно.
+        needed = prepared_operation["output_length"].value
+        output_buffer = allocate_retry_buffer("шифротекста", needed)
         try:
             rv = funcs["C_Encrypt"](
                 session,
@@ -1142,60 +1144,27 @@ def encrypt_with_generated_key(
                 ctypes.byref(prepared_operation["output_length"]),
             )
             rv_ok(rv, f"C_Encrypt(data, {algorithm['name']})")
-            # Длину шифротекста сообщает недоверенный модуль: при сбое или
-            # подмене она может превысить ёмкость выделенного буфера. Как и
-            # для ulSignatureLen/pulDigestLen/pulPlaintextLen, проверяем до
-            # любого использования; проверка внутри try, чтобы временный
-            # буфер затирался при этой ошибке.
-            output_length = int(prepared_operation["output_length"].value)
-            # Нулевая длина при CKR_OK нарушает контракт PKCS#11 так же, как
-            # нулевая ulSignatureLen (sign_file) и pulDigestLen
-            # (verify_signature): шифротекст нулевой длины при непустых
-            # входных данных бессмыслен, а сбой модуля маскировался бы под
-            # рядовый провал самопроверки. Отвергаем до использования.
-            # Пустой вход — легитимное исключение: потоковый шифр обязан
-            # вернуть шифротекст нулевой длины для пустых данных, поэтому
-            # проверка применяется только при непустых входных данных
-            # (завышенная длина отвергается всегда, ниже).
-            if data_size and output_length == 0:
-                raise InvalidModuleLengthError(
-                    f"Модуль вернул некорректную длину шифротекста: 0 "
-                    f"(ёмкость буфера {needed})"
-                )
-            if output_length > needed:
-                raise InvalidModuleLengthError(
-                    f"Модуль вернул некорректную длину шифротекста: "
-                    f"{output_length} > ёмкости буфера {needed}"
-                )
+            elapsed = time.perf_counter() - started
+            output_length = checked_output_length(
+                "шифротекста", prepared_operation["output_length"].value, needed,
+                allow_empty=not data_size,
+            )
         except BaseException:
             ctypes.memset(output_buffer, 0, len(output_buffer))
             raise
-        elapsed = time.perf_counter() - started
         return output_length, elapsed, output_buffer
     rv_ok(rv, f"C_Encrypt(data, {algorithm['name']})")
-    output_length = int(prepared_operation["output_length"].value)
-    # Нулевая длина при CKR_OK нарушает контракт PKCS#11 так же, как
-    # нулевая ulSignatureLen/pulDigestLen: отвергаем до любого использования
-    # (до превью, памяти и самопроверки расшифрования). Для пустого входа
-    # шифротекст нулевой длины валиден (потоковый шифр), поэтому проверка
-    # применяется только при непустых входных данных.
-    if data_size and output_length == 0:
-        raise InvalidModuleLengthError(
-            f"Модуль вернул некорректную длину шифротекста: 0 "
-            f"(ёмкость буфера {len(encrypted_buffer)})"
-        )
-    # Та же проверка для основного пути: длина шифротекста от недоверенного
-    # модуля не может превышать ёмкость переданного буфера.
-    if output_length > len(encrypted_buffer):
-        raise InvalidModuleLengthError(
-            f"Модуль вернул некорректную длину шифротекста: "
-            f"{output_length} > ёмкости буфера {len(encrypted_buffer)}"
-        )
     elapsed = time.perf_counter() - started
+    output_length = checked_output_length(
+        "шифротекста", prepared_operation["output_length"].value, len(encrypted_buffer),
+        allow_empty=not data_size,
+    )
     return output_length, elapsed, encrypted_buffer
 
 
 def sign_once(session, funcs, private_key, mechanism, data_pointer, data_size, signature_pointer, output_length):
+    # C_Sign заменяет исходную ёмкость фактической длиной.
+    capacity = output_length.value
     started = time.perf_counter()
     rv = funcs["C_SignInit"](session, ctypes.byref(mechanism), private_key)
     rv_ok(rv, "C_SignInit")
@@ -1208,19 +1177,8 @@ def sign_once(session, funcs, private_key, mechanism, data_pointer, data_size, s
         ctypes.byref(output_length),
     )
     if rv == CKR_BUFFER_TOO_SMALL:
-        # По PKCS#11 после CKR_BUFFER_TOO_SMALL токен сообщает нужный размер,
-        # операция остаётся инициализированной — повторяем C_Sign с буфером
-        # нужного размера. Как и в encrypt_with_generated_key, временный
-        # буфер затирается при ошибке повторного вызова.
-        needed = int(output_length.value)
-        # Размер сообщает недоверенный модуль: отвергаем абсурдные значения
-        # (0 или больше разумного потолка) ДО аллокации — тот же контракт
-        # валидации длины, что и после повторного вызова (v2.12).
-        if needed == 0 or needed > MAX_RETRY_OUTPUT_BYTES:
-            raise InvalidModuleLengthError(
-                f"Модуль вернул некорректную длину подписи для повторного вызова: {needed}"
-            )
-        retry_buffer = (CK_BYTE * needed)()
+        needed = output_length.value
+        retry_buffer = allocate_retry_buffer("подписи", needed)
         try:
             rv = funcs["C_Sign"](
                 session,
@@ -1230,38 +1188,15 @@ def sign_once(session, funcs, private_key, mechanism, data_pointer, data_size, s
                 ctypes.byref(output_length),
             )
             rv_ok(rv, "C_Sign(data, retry)")
-            # ulSignatureLen после повторного вызова сообщает недоверенный
-            # модуль: валидируем здесь, как в retry-ветке
-            # encrypt_with_generated_key, — тот же контракт «0 или
-            # завышенная длина до использования». Проверка внутри try, чтобы
-            # retry-буфер затирался при ошибке: sign_once ни при каком исходе
-            # не возвращает непроверенную длину и незатёртый буфер, даже если
-            # вызывающий код не делает собственной проверки (у sign_file она
-            # остаётся для основного пути). Нулевая длина подписи невалидна
-            # всегда — в отличие от шифротекста пустого входа, подпись
-            # не бывает пустой.
-            signature_length = int(output_length.value)
-            if signature_length == 0:
-                raise InvalidModuleLengthError(
-                    f"Модуль вернул некорректную длину подписи: 0 "
-                    f"(ёмкость буфера {needed})"
-                )
-            if signature_length > needed:
-                raise InvalidModuleLengthError(
-                    f"Модуль вернул некорректную длину подписи: "
-                    f"{signature_length} > ёмкости буфера {needed}"
-                )
+            elapsed = time.perf_counter() - started
+            signature_length = checked_output_length("подписи", output_length.value, needed)
         except BaseException:
             ctypes.memset(retry_buffer, 0, len(retry_buffer))
             raise
-        return time.perf_counter() - started, signature_length, retry_buffer
+        return elapsed, signature_length, retry_buffer
     rv_ok(rv, "C_Sign(data)")
-    # По PKCS#11 C_Sign записывает в output_length фактическую длину подписи:
-    # возвращаем её, чтобы вызывающий код не печатал и не проверял мусорный
-    # хвост буфера, если модуль вернул длину меньше выделенной ёмкости.
-    # Третий элемент — retry-буфер при CKR_BUFFER_TOO_SMALL (None, если повтора
-    # не было): вызывающий код обязан затереть его и использовать для подписи.
-    return time.perf_counter() - started, int(output_length.value), None
+    elapsed = time.perf_counter() - started
+    return elapsed, checked_output_length("подписи", output_length.value, capacity), None
 
 
 def calculate_benchmark_metrics(data_size, count, operation_times, total_elapsed):
@@ -1310,38 +1245,11 @@ def decrypt_and_check(session, funcs, key_handle, algorithm, ciphertext, params,
             ctypes.byref(plaintext_len),
         )
         rv_ok(rv, f"C_Decrypt(data, {algorithm['name']})")
-        # pulPlaintextLen возвращает недоверенный модуль: при сбое или подмене
-        # он может сообщить длину открытого текста больше ёмкости буфера — как
-        # уже проверяется для ulSignatureLen (sign_once) и pulDigestLen
-        # (verify_signature). Завышенная длина привела бы к сравнению
-        # открытого текста по недоверенной длине и маскировала бы сбой модуля
-        # под безликую ошибку самопроверки, поэтому длину проверяем до
-        # любого использования.
-        plaintext_capacity = len(plaintext)
-        # Нулевая длина при CKR_OK нарушает контракт PKCS#11 так же, как
-        # нулевая ulSignatureLen (sign_file) и pulDigestLen
-        # (verify_signature): без проверки пустой открытый текст сравнился бы
-        # с ожидаемым по нулевой длине, а сбой или подмена модуля
-        # маскировались бы под рядовый провал самопроверки —
-        # тот же контракт «0 или завышенная длина до использования», что и
-        # в остальных ветках. Пустой шифротекст — легитимное исключение
-        # (шифрование пустого файла потоковым шифром): он обязан
-        # расшифровываться в пустой открытый текст, поэтому нулевая длина
-        # отвергается только для непустого шифротекста; сценарий «пустой
-        # ожидаемый текст + непустой шифротекст + сломанный модуль»
-        # по-прежнему отсекается этой проверкой.
-        if len(ciphertext) > 0 and int(plaintext_len.value) == 0:
-            raise InvalidModuleLengthError(
-                f"Модуль вернул некорректную длину открытого текста: 0 "
-                f"(ёмкость буфера {plaintext_capacity})"
-            )
-        if int(plaintext_len.value) > plaintext_capacity:
-            raise InvalidModuleLengthError(
-                f"Модуль вернул некорректную длину открытого текста: "
-                f"{int(plaintext_len.value)} > ёмкости буфера {plaintext_capacity}"
-            )
-        # Сравниваем буферы напрямую, не создавая bytes-копию открытого текста.
-        decrypted = memoryview(plaintext)[: int(plaintext_len.value)]
+        size = checked_output_length(
+            "открытого текста", plaintext_len.value, len(plaintext), allow_empty=len(ciphertext) == 0,
+        )
+        # Сравнение без дополнительной bytes-копии открытого текста.
+        decrypted = memoryview(plaintext)[:size]
         if decrypted != expected_plaintext:
             raise PKCS11Error(f"Самопроверка расшифрования {algorithm['name']} не пройдена")
     finally:
@@ -1362,13 +1270,6 @@ def signature_buffer_length(session, funcs, pair):
                 continue
             modulus_bits = attr_ulong(session, funcs, handle, CKA_MODULUS_BITS)
             if modulus_bits:
-                # CKA_MODULUS_BITS сообщает недоверенный модуль: при сбое или
-                # подмене он может запросить аллокацию гигантского буфера
-                # подписи — тот же класс угрозы, что уже закрыт валидацией
-                # retry-размера ДО аллокации (sign_once,
-                # encrypt_with_generated_key). Проверяем ёмкость здесь,
-                # чтобы (CK_BYTE * capacity)() в sign_file не выполнялся
-                # с непроверенным значением.
                 capacity = int(modulus_bits) // 8
                 if capacity == 0 or capacity > MAX_RETRY_OUTPUT_BYTES:
                     raise InvalidModuleLengthError(
@@ -1386,55 +1287,21 @@ def verify_signature(session, funcs, pair, data_buffer, data_size, signature_byt
 
     algorithm = pair.get("algorithm")
     info = KEY_TYPES.get(algorithm)
-    # Страж проверяет ключ "sign_mechanism": именно он используется ниже
-    # (совместный механизм хеширования и подписи, тот же путь, что у
-    # подписи). Раньше страж проверял "verify_mechanism", оставшийся от
-    # удалённого пути digest+verify, — при расхождении таблицы функция
-    # падала с сырым KeyError вместо диагностируемой PKCS11Error.
     if not info or "sign_mechanism" not in info:
         raise PKCS11Error(f"Неподдерживаемый тип ключа для проверки подписи: {pair_algorithm_name(algorithm)}")
-    # Длину подписи вызывающий код берёт из данных недоверенного модуля
-    # (ulSignatureLen): нулевая длина при CKR_OK нарушает контракт PKCS#11
-    # для всех поддерживаемых механизмов проверки, как нулевой ulSignatureLen
-    # в sign_once/sign_file. Без проверки C_Verify получил бы пустую подпись,
-    # а сбой или подмена модуля маскировались бы под безликий провал
-    # самопроверки. Отвергаем до любого использования (до C_VerifyInit):
-    # тот же контракт «0 или завышенная длина до использования»,
-    # что и в остальных ветках; завышенную длину до вызова отвергает
-    # валидация ёмкости буфера в sign_file.
     if len(signature_bytes) == 0:
         raise InvalidModuleLengthError(
             "Модуль вернул некорректную длину подписи для самопроверки: 0"
         )
-    verify_data = data_buffer
-    verify_data_size = data_size
     signature = None
     try:
-        # ГОСТ: подпись проверяем тем же совместным механизмом хеширования и
-        # подписи с OID-параметром, что использует подпись
-        # (signing_mechanism_for_pair, info["sign_mechanism"]/["sign_params"]).
-        # C_VerifyInit с параметровым CKM_GOSTR3410/CKM_GOSTR3410_512
-        # отклоняется SoftHSM-форком (CKR_MECHANISM_INVALID, см. revert
-        # b698efc), а CKM_GOSTR3410/CKM_GOSTR3410_512 без OID-параметра не
-        # проходит на модулях, валидирующих параметр механизма (реальный
-        # Rutoken ECP), — обязательная самопроверка корректной ГОСТ-подписи
-        # не выполнялась. Совместный механизм с параметром — единый путь,
-        # подтверждённый и e2e на форке (так выполняется подпись), и
-        # документацией Рутокен ЭЦП; отдельный C_Digest больше не нужен.
-        # RSA: CKM_SHA256_RSA_PKCS над исходными данными, как раньше.
+        # И подпись, и её проверка используют один механизм над исходным файлом.
         verify_mechanism, verify_keepalive = mechanism_with_optional_param(
             info["sign_mechanism"], info.get("sign_params"),
         )
 
         if isinstance(signature_bytes, ctypes.Array) and ctypes.sizeof(signature_bytes._type_) == 1:
-            # Подпись уже лежит в затираемом ctypes-буфере вызывающего кода
-            # (sign_file передаёт last_signature_bytes): проверяем на месте,
-            # без второй копии в heap. Исходный буфер не затираем — он
-            # принадлежит вызывающему коду и очищается в его finally.
-            # Повторное `signature = None` здесь удалено (v2.13): переменная
-            # гарантированно None (инициализация перед try), мёртвое
-            # присваивание маскировало бы ошибку будущей правки вместо
-            # громкого UnboundLocalError (прецедент 223a528).
+            # Буфер принадлежит вызывающему коду, здесь его затирать нельзя.
             verify_buffer = signature_bytes
         else:
             signature = (CK_BYTE * len(signature_bytes)).from_buffer_copy(signature_bytes)
@@ -1443,64 +1310,46 @@ def verify_signature(session, funcs, pair, data_buffer, data_size, signature_byt
         rv_ok(rv, "C_VerifyInit(self-check)")
         rv = funcs["C_Verify"](
             session,
-            verify_data,
-            CK_ULONG(verify_data_size),
+            data_buffer,
+            CK_ULONG(data_size),
             verify_buffer,
             CK_ULONG(len(signature_bytes)),
         )
         rv_ok(rv, "C_Verify(self-check)")
     finally:
-        # Затираем копию подписи, если она создавалась (при проверке на месте
-        # копии нет: исходный буфер принадлежит вызывающему коду и затирается
-        # в его finally). Временных дайджестов больше нет: ГОСТ-подпись
-        # проверяется совместным механизмом над исходными данными.
-        # Очистка охватывает и падения C_VerifyInit: копия создаётся внутри try.
         if signature is not None:
             ctypes.memset(signature, 0, len(signature))
 
 
-# Initial output headroom; CKR_BUFFER_TOO_SMALL still resizes if a module needs more.
+# Дополнительная ёмкость на первом вызове. При CKR_BUFFER_TOO_SMALL
+# повторяем операцию с буфером запрошенного размера в пределах лимита.
 MAX_CIPHERTEXT_OVERHEAD = 32
-
-# Верхняя граница разумного размера retry-буфера: недоверенный модуль на
-# CKR_BUFFER_TOO_SMALL может сообщить любую длину (например, 1 ТиБ). Без
-# проверки она уходила в (CK_BYTE * needed)() до какой-либо валидации —
-# попытка аллокации заканчивалась MemoryError или деградацией через swap.
 MAX_RETRY_OUTPUT_BYTES = 1 << 30
-
-# Сколько байт последнего шифротекста читается для Base64-превью (256 символов base64 = 192 байта).
-PREVIEW_CIPHERTEXT_BYTES = 192
-
-# Верхняя граница размера входного файла: размер контролирует пользователь, и
-# encrypt_file/sign_file аллоцируют по буферу размером с файл (вход + выход,
-# суммарно ~2× размера). Без проверки гигантский файл (опечатка в пути,
-# образ диска) заканчивался MemoryError с сырым traceback через generic-
-# обработчик run_menu либо деградацией через swap — вместо диагностируемой
-# ошибки до аллокации. Тот же контракт «валидация пользовательского размера
-# до аллокации», что для retry-буферов (MAX_RETRY_OUTPUT_BYTES), атрибутов
-# модуля (attr_bytes) и ёмкости подписи (CKA_MODULUS_BITS).
 MAX_INPUT_FILE_BYTES = 1 << 30
-
-# Верхняя граница количества элементов в списках, которые возвращает
-# недоверенный модуль (C_GetMechanismList, C_GetSlotList): счётчик сообщает
-# сам модуль, и без проверки гигантское значение уходило в
-# (CK_MECHANISM_TYPE * count)() до какой-либо валидации — MemoryError или
-# деградация через swap вместо диагностируемой ошибки. Тот же контракт
-# «валидация размера от недоверенного модуля ДО аллокации», что для
-# retry-буферов (MAX_RETRY_OUTPUT_BYTES), атрибутов (attr_bytes), ёмкости
-# подписи (CKA_MODULUS_BITS) и входного файла (MAX_INPUT_FILE_BYTES).
 MAX_MODULE_LIST_COUNT = 1 << 16
+PREVIEW_CIPHERTEXT_BYTES = 192  # 256 символов Base64
+
+
+def read_benchmark_input(file_path):
+    """При ошибке чтения возвращает управление меню до начала измерений."""
+    try:
+        return read_file_into_wipeable_buffer(file_path)
+    except MemoryError as error:
+        detail = f" ({error})" if str(error) else ""
+        print(f"Не удалось прочитать файл: недостаточно памяти{detail}")
+    except (OSError, PKCS11Error) as error:
+        print(f"Не удалось прочитать файл: {error}")
+    return None
 
 
 def encrypt_file(session, funcs, slot_id):
-    raw_path = input("Что зашифровать? ").strip().strip('"')
+    raw_path = input("Что зашифровать? [Enter: lorem-500kb.txt] ").strip().strip('"')
     file_path = resolve_sample_file_path(raw_path)
     if not file_path.is_file():
         print(f"Файл не найден или это не обычный файл: {file_path}")
         return
 
-    count = prompt_operation_count("зашифровать")
-    warmup_count = prompt_warmup_count()
+    count, warmup_count = prompt_benchmark_counts("зашифровать")
     mode_info = choose_crypto_mode()
     algorithm = choose_encryption_algorithm()
 
@@ -1513,34 +1362,14 @@ def encrypt_file(session, funcs, slot_id):
         if mechanism_type not in mechanisms:
             raise PKCS11Error(f"Токен не поддерживает механизм 0x{mechanism_type:08X} для {algorithm['name']}")
 
-    # Читаем файл сразу в затираемый ctypes-буфер: обычный bytes нельзя
-    # обнулить, и открытый текст оставался бы в heap до GC.
-    sensitive_buffers = []
-    try:
-        data_buffer, file_size = read_file_into_wipeable_buffer(file_path)
-    except (OSError, PKCS11Error, MemoryError) as error:
-        # MemoryError: аллокация (CK_BYTE * file_size)() внутри хелпера может
-        # не удаться и при размере в пределах MAX_INPUT_FILE_BYTES (фрагментация,
-        # контейнерные лимиты). Без перехвата пользователь получал бы сырой
-        # traceback через generic-обработчик run_menu вместо диагностируемого
-        # сообщения — тот же контракт «диагностируемая ошибка вместо
-        # MemoryError», что уже закрыт для недоверенных размеров (v2.12).
-        # Чувствительных данных при этом отказе в памяти нет: буфер не создан,
-        # а при отказе чтения хелпер затирает его сам. Зеркально sign_file.
-        print(f"Не удалось прочитать файл: {error}")
+    data = read_benchmark_input(file_path)
+    if data is None:
         return
-    sensitive_buffers.append(data_buffer)
-    # key_handle инициализируется до try: finally обязан видеть его (None,
-    # если генерация ключа ещё не начиналась) даже при отказе первой же
-    # строки внутри try.
+    data_buffer, file_size = data
+    sensitive_buffers = [data_buffer]
     key_handle = None
 
     try:
-        # От регистрации data_buffer в sensitive_buffers (см. выше) зона
-        # finally уже активна: cast/CK_ULONG/RetryBufferSlot перенесены
-        # внутрь try — исключение между append и try оставляло бы открытый
-        # текст незатёртым и вне контроля finally (зеркальное расхождение
-        # с sign_file, где эти строки уже внутри try).
         setup_started = time.perf_counter()
         data_pointer = ctypes.cast(data_buffer, CK_BYTE_PTR)
         data_size = CK_ULONG(file_size)
@@ -1567,29 +1396,15 @@ def encrypt_file(session, funcs, slot_id):
                 operation,
             )
             if output_buffer is not encrypted_buffer:
-                # Retry-буфер регистрируется в sensitive_buffers ДО затирания
-                # (adopt + немедленный release, единый путь RetryBufferSlot):
-                # исключение между возвратом encrypt_with_generated_key и
-                # memset (например, KeyboardInterrupt во время прогрева)
-                # оставляло бы шифротекст незатёртым и вне контроля finally —
-                # тот же контракт «регистрация сразу после получения», что
-                # у измеряемых операций.
                 retry_slot.adopt(output_buffer)
                 retry_slot.release()
         warmup_elapsed = time.perf_counter() - warmup_started
 
         operation_times = []
-        total_started = time.perf_counter()
         measured_operations = encryption_operations[warmup_count:]
-        if not measured_operations:
-            raise PKCS11Error("Нет ни одной операции шифрования: количество и прогрев должны быть больше 0")
+        total_started = time.perf_counter()
         for operation in measured_operations:
-            # Предыдущий retry-буфер затирается ДО запуска новой операции
-            # (единый путь RetryBufferSlot.release): иначе при падении
-            # C_EncryptInit/C_Encrypt буфер с чувствительным шифротекстом
-            # остался бы незатёртым до finally, а sensitive_buffers удерживал
-            # бы до count шифротекстов одновременно — память освобождается
-            # сразу, а не в finally (при повторяющихся retry это гигабайты).
+            # Освобождаем предыдущий результат до начала следующей операции.
             retry_slot.release()
             encrypted_len, operation_elapsed, output_buffer = encrypt_with_generated_key(
                 session,
@@ -1601,24 +1416,12 @@ def encrypt_file(session, funcs, slot_id):
                 encrypted_buffer,
                 operation,
             )
-            # Retry-буфер регистрируем в sensitive_buffers сразу после
-            # получения (RetryBufferSlot.adopt): единый путь очистки в finally
-            # затирает его при любом исходе, в дополнение к упреждающему
-            # затиранию перед следующей операцией.
             retry_slot.adopt(output_buffer if output_buffer is not encrypted_buffer else None)
             operation_times.append(operation_elapsed)
         total_elapsed = time.perf_counter() - total_started
         last_params = measured_operations[-1]["params"]
-        # Самопроверка ниже сравнивает буферы напрямую, без bytes-копии
-        # шифротекста. После затирания буферов в finally живая ссылка на
-        # буфер не нужна: сохраняем только длину, чтобы после очистки не
-        # оставалось указателя на затёртую память.
         last_output_length = encrypted_len
-        # Копия для Base64-превью создаётся внутри try, до finally — и в
-        # затираемый ctypes-буфер (в sensitive_buffers): bytes(...)-копия
-        # оставалась бы в heap незатёртой до GC. Base64 вычисляется здесь же
-        # напрямую из буфера (как в sign_file), строка печатается после
-        # finally, когда сам буфер уже затёрт.
+        # До очистки сохраняем только превью в Base64.
         preview_size = min(encrypted_len, PREVIEW_CIPHERTEXT_BYTES)
         preview_buffer = (CK_BYTE * preview_size)()
         sensitive_buffers.append(preview_buffer)
@@ -1645,20 +1448,10 @@ def encrypt_file(session, funcs, slot_id):
             # дальше, чтобы процесс завершился с ненулевым кодом.
             print(f"Самопроверка расшифрования: НЕ УСПЕШНО ({error})", file=sys.stderr)
             raise SelfCheckError(f"Самопроверка расшифрования не пройдена: {error}") from error
-        # Шифротекст последней измеряемой операции проверен расшифрованием:
-        # retry-буфер больше не нужен и затирается сразу, как и все
-        # промежуточные retry-буферы. Без этого две копии шифротекста
-        # сосуществовали бы до finally. На провале самопроверки буфер
-        # по-прежнему затирается в finally ровно один раз (единый контракт
-        # «ровно одно затирание»).
         retry_slot.release()
     finally:
         cleanup_error = None
-        # C_DestroyObject объявлен как возвращающий CK_RV, но реальный
-        # биндинг/обёртка funcs может бросить Python-исключение вместо
-        # возврата кода. Если не перехватить его здесь, finally прервётся
-        # ДО цикла затирания: открытый текст и шифротекст останутся
-        # незатёртыми в памяти, а исходное исключение будет потеряно.
+        # Любую ошибку удаления ключа обрабатываем после затирания буферов.
         try:
             if key_handle:
                 rv = funcs["C_DestroyObject"](session, key_handle)
@@ -1668,11 +1461,6 @@ def encrypt_file(session, funcs, slot_id):
             cleanup_error = PKCS11Error(
                 f"C_DestroyObject(secret encryption key): {error.__class__.__name__}: {error}"
             )
-        # Затираем буферы до любого raise: прерывание finally раньше memset
-        # оставляло бы открытый текст и шифротекст в памяти незатёртыми.
-        # Retry-буфер регистрируется в sensitive_buffers сразу после получения,
-        # поэтому отдельный проход по нему здесь не нужен: единственный путь
-        # очистки — общий цикл ниже (как в sign_file).
         for buffer in sensitive_buffers:
             ctypes.memset(buffer, 0, len(buffer))
         if cleanup_error is not None:
@@ -1688,14 +1476,6 @@ def encrypt_file(session, funcs, slot_id):
     print(f"Механизм генерации ключа: 0x{algorithm['key_gen_mechanism']:08X}")
     print(f"Механизм шифрования: 0x{algorithm['encrypt_mechanism']:08X}")
     print("Самопроверка расшифрованием: успешно")
-    # Параметры последнего шифрования непусты для ВСЕХ алгоритмов
-    # ENCRYPTION_ALGORITHMS (CTR-ACPKM — период+IV, ГОСТ 28147-89 — IV),
-    # поэтому вывод безусловный: прежняя альтернативная ветка для пустых
-    # параметров была недостижима (покрытие не выполняло её ни в одном из
-    # тестов) и удалена по контракту серии «каждая ветка закрепляется
-    # red-check-регрессией; принципиально непокрываемые ветки удаляются»
-    # (прецедент a111f43). Тест test_encrypt_params_unreachable_branch
-    # фиксирует отсутствие ветки в исходнике (red-check).
     print(f"Параметры последнего шифрования: {last_params.hex().upper()}")
     print(f"Файл: {file_path}")
     print(f"Размер исходных данных: {file_size} байт")
@@ -1751,13 +1531,12 @@ def find_pair_menu(session, funcs):
 
 
 def sign_file(session, funcs, slot_id):
-    raw_path = input("Что подписать? ").strip().strip('"')
+    raw_path = input("Что подписать? [Enter: lorem-500kb.txt] ").strip().strip('"')
     file_path = resolve_sample_file_path(raw_path)
     if not file_path.is_file():
         print(f"Файл не найден или это не обычный файл: {file_path}")
         return
-    count = prompt_operation_count("подписать")
-    warmup_count = prompt_warmup_count()
+    count, warmup_count = prompt_benchmark_counts("подписать")
     pairs = find_pairs(session, funcs)
     if not pairs:
         print("Пары не найдены")
@@ -1770,11 +1549,6 @@ def sign_file(session, funcs, slot_id):
     if not pair.get("public"):
         print("У найденной пары нет открытого ключа, обязательная самопроверка подписи невозможна")
         return
-    # Проверяем поддержку механизма подписи ДО чтения файла и аллокации
-    # буферов (та же диагностика, что в encrypt_file для механизмов
-    # генерации/шифрования): иначе при отсутствии механизма у токена
-    # пользователь получал бы сырую ошибку C_SignInit в середине benchmark,
-    # уже после чтения файла и выделения буферов подписи.
     algorithm = pair.get("algorithm")
     algorithm_info = KEY_TYPES.get(algorithm)
     if not algorithm_info or "sign_mechanism" not in algorithm_info:
@@ -1786,31 +1560,13 @@ def sign_file(session, funcs, slot_id):
             f"Токен не поддерживает механизм подписи 0x{sign_mechanism_type:08X} "
             f"для {algorithm_info['name']}"
         )
-    # Ёмкость буфера подписи берётся из недоверенного атрибута CKA_MODULUS_BITS:
-    # валидируем её здесь, ДО чтения файла и аллокации буферов (тот же
-    # префлайт-контракт, что у проверки механизма выше) — иначе при
-    # некорректном размере модуля пользователь получал бы
-    # InvalidModuleLengthError посреди benchmark, когда открытый текст уже
-    # прочитан в чувствительный буфер.
     signature_capacity = signature_buffer_length(session, funcs, pair)
 
-    # Читаем файл сразу в затираемый ctypes-буфер: обычные bytes нельзя
-    # обнулить, и открытый текст оставался бы в heap до GC.
-    sensitive_buffers = []
-    try:
-        data_buffer, file_size = read_file_into_wipeable_buffer(file_path)
-    except (OSError, PKCS11Error, MemoryError) as error:
-        # MemoryError: аллокация (CK_BYTE * file_size)() внутри хелпера может
-        # не удаться и при размере в пределах MAX_INPUT_FILE_BYTES (фрагментация,
-        # контейнерные лимиты). Без перехвата пользователь получал бы сырой
-        # traceback через generic-обработчик run_menu вместо диагностируемого
-        # сообщения — тот же контракт «диагностируемая ошибка вместо
-        # MemoryError», что уже закрыт для недоверенных размеров (v2.12).
-        # Чувствительных данных при этом отказе в памяти нет: буфер не создан,
-        # а при отказе чтения хелпер затирает его сам. Зеркально encrypt_file.
-        print(f"Не удалось прочитать файл: {error}")
+    data = read_benchmark_input(file_path)
+    if data is None:
         return
-    sensitive_buffers.append(data_buffer)
+    data_buffer, file_size = data
+    sensitive_buffers = [data_buffer]
     try:
         setup_started = time.perf_counter()
         data_pointer = ctypes.cast(data_buffer, CK_BYTE_PTR)
@@ -1822,8 +1578,8 @@ def sign_file(session, funcs, slot_id):
         output_lengths = [CK_ULONG(signature_capacity) for _ in range(warmup_count + count)]
         setup_elapsed = time.perf_counter() - setup_started
 
-        warmup_started = time.perf_counter()
         retry_slot = RetryBufferSlot(sensitive_buffers)
+        warmup_started = time.perf_counter()
         for output_length in output_lengths[:warmup_count]:
             _, _, retry_buffer = sign_once(
                 session,
@@ -1836,29 +1592,15 @@ def sign_file(session, funcs, slot_id):
                 output_length,
             )
             if retry_buffer is not None:
-                # Подпись из прогрева не используется, буфер сразу затираем.
-                # Регистрация в sensitive_buffers ДО затирания (adopt +
-                # немедленный release, единый путь RetryBufferSlot):
-                # исключение между возвратом sign_once и memset (например,
-                # KeyboardInterrupt во время прогрева) оставляло бы подпись
-                # незатёртой и вне контроля finally — тот же контракт
-                # «регистрация сразу после получения», что у измеряемых
-                # операций.
                 retry_slot.adopt(retry_buffer)
                 retry_slot.release()
         warmup_elapsed = time.perf_counter() - warmup_started
 
         operation_times = []
         measured_output_lengths = output_lengths[warmup_count:]
-        if not measured_output_lengths:
-            raise PKCS11Error("Нет ни одной операции подписания: количество и прогрев должны быть больше 0")
         total_started = time.perf_counter()
         for output_length in measured_output_lengths:
-            # Предыдущий retry-буфер затирается ДО запуска новой операции
-            # (единый путь RetryBufferSlot.release): иначе при ошибке или
-            # падении недоверенного модуля в C_SignInit/C_Sign подпись
-            # оставалась бы в памяти незатёртой до finally (тот же порядок,
-            # что в encrypt_file); память освобождается сразу, а не в finally.
+            # Освобождаем предыдущий результат до начала следующей операции.
             retry_slot.release()
             operation_elapsed, signature_length, retry_buffer = sign_once(
                 session,
@@ -1870,71 +1612,21 @@ def sign_file(session, funcs, slot_id):
                 signature_pointer,
                 output_length,
             )
-            # Retry-буфер добавляем в затирание до любых проверок (единый путь
-            # RetryBufferSlot.adopt): при ошибке ниже finally обязан его затереть.
             retry_slot.adopt(retry_buffer)
-            # ulSignatureLen возвращает недоверенный модуль: при сбое или
-            # подмене он может сообщить длину больше ёмкости буфера. Тогда
-            # memmove копии подписи и C_Verify читали бы за границей буфера
-            # подписи, поэтому длину проверяем до любого использования.
-            # Нулевая длина при CKR_OK тоже нарушает контракт PKCS#11 для
-            # подписи: без проверки пустая подпись ушла бы в C_Verify, а сбой
-            # модуля маскировался бы под рядовый провал самопроверки — тот же
-            # контракт «0 или завышенная длина до использования», что и в
-            # sign_once/signature_buffer_length. Ёмкость буфера, принявшего
-            # подпись в ЭТОЙ итерации (главный буфер или retry-буфер),
-            # получает отдельное имя effective_capacity: перезапись
-            # signature_capacity затеняла бы префлайт-валидированную ёмкость
-            # главного буфера, и любая будущая правка, читающая её после
-            # цикла, молча получала бы значение последней итерации (класс
-            # зеркальных расхождений 2c45d37/a989316).
-            effective_capacity = len(retry_buffer) if retry_buffer is not None else len(signature)
-            if signature_length == 0:
-                raise InvalidModuleLengthError(
-                    f"Модуль вернул некорректную длину подписи: 0 "
-                    f"(ёмкость буфера {effective_capacity})"
-                )
-            if signature_length > effective_capacity:
-                raise InvalidModuleLengthError(
-                    f"Модуль вернул некорректную длину подписи: "
-                    f"{signature_length} > ёмкости буфера {effective_capacity}"
-                )
-            # Результат каждой измеряемой операции заменяет предыдущий:
-            # иначе после итерации с retry (CKR_BUFFER_TOO_SMALL) и следующей
-            # без retry последняя подпись читалась бы из устаревшего
-            # retry-буфера, а сам буфер оставался бы незатёртым до finally.
-            if retry_buffer is not None:
-                # Подпись записана в retry-буфер: читаем результат именно из него.
-                last_signature_source = retry_buffer
-            else:
-                last_signature_source = signature
+            last_signature_source = retry_buffer if retry_buffer is not None else signature
             operation_times.append(operation_elapsed)
             last_signature_length = signature_length
 
         total_elapsed = time.perf_counter() - total_started
-        # Копия подписи нужна для самопроверки и Base64-вывода. Как и в
-        # encrypt_file, единственная неизбежная копия создаётся в затираемый
-        # ctypes-буфер и попадает в sensitive_buffers: bytes-копия в heap
-        # осталась бы незатёртой до GC (та же проблема, что уже исправлена
-        # для шифротекста).
+        # Передаём в самопроверку ровно фактическую длину последней подписи.
         last_signature_bytes = (CK_BYTE * last_signature_length)()
         sensitive_buffers.append(last_signature_bytes)
         ctypes.memmove(last_signature_bytes, last_signature_source, last_signature_length)
-        # Подпись последней измеряемой операции скопирована в
-        # last_signature_bytes: retry-буфер (если был) больше не нужен и
-        # затирается сразу, как и все промежуточные retry-буферы (единый
-        # контракт «ровно одно затирание», единый путь RetryBufferSlot.release).
         retry_slot.release()
         metrics = calculate_benchmark_metrics(file_size, count, operation_times, total_elapsed)
         # В b64encode передаём затираемый буфер напрямую (ctypes-массивы
         # поддерживают buffer-протокол): явная bytes(...)-обёртка создавала бы
         # вторую полную незатираемую копию подписи в heap.
-        # last_signature_length не может быть 0: guard «некорректная длина
-        # подписи: 0» в измеряемом цикле отвергает нулевую длину до этой
-        # точки, а пустой список измеряемых операций отвергается отдельным
-        # guard'ом. Прежняя условная ветка `else ""` была недостижима
-        # (принципиально непокрываема red-check'ом) и удалена по контракту
-        # серии (прецеденты a111f43/71298c5).
         signature_base64 = base64.b64encode(last_signature_bytes).decode("ascii")
         try:
             verify_signature(session, funcs, pair, data_buffer, file_size, last_signature_bytes)
@@ -1953,14 +1645,6 @@ def sign_file(session, funcs, slot_id):
         for buffer in sensitive_buffers:
             ctypes.memset(buffer, 0, len(buffer))
 
-    # Пользовательский вывод выполняется ПОСЛЕ finally: все sensitive-буферы
-    # (открытый текст файла, подпись, retry-буферы) уже затёрты, поэтому
-    # исключение в блоке вывода (BrokenPipeError при '| head',
-    # UnicodeEncodeError, KeyboardInterrupt) обрабатывается, когда
-    # чувствительные данные больше не присутствуют в памяти. Тот же контракт
-    # «печать после затирания», что уже реализован в encrypt_file; прежнее
-    # расположение печатей внутри try до finally было зеркальным
-    # расхождением функций — источником дефектов серии 2c45d37/a989316.
     print_pair("Подпись выполнена ключом", pair)
     print(f"Алгоритм подписи: {pair_algorithm_name(pair.get('algorithm'))}")
     print(f"Режим хеширования: {hash_mode_name}")
@@ -1978,11 +1662,11 @@ def sign_file(session, funcs, slot_id):
 def show_menu():
     print()
     print("Выберите действие:")
-    print("1) найти ключевую пару")
+    print("1) показать ключевые пары")
     print("2) сгенерировать ключевую пару")
     print("3) удалить ключевую пару")
-    print("4) подписать 500 килобайт данных")
-    print("5) шифровать 500 килобайт данных")
+    print("4) подписать файл")
+    print("5) зашифровать файл")
     print("0) выйти")
     return input("> ").strip()
 
@@ -2027,8 +1711,6 @@ def prepare_functions(library):
         "C_Sign": [CK_SESSION_HANDLE, CK_BYTE_PTR, CK_ULONG, CK_BYTE_PTR, ctypes.POINTER(CK_ULONG)],
         "C_VerifyInit": [CK_SESSION_HANDLE, ctypes.POINTER(CK_MECHANISM), CK_OBJECT_HANDLE],
         "C_Verify": [CK_SESSION_HANDLE, CK_BYTE_PTR, CK_ULONG, CK_BYTE_PTR, CK_ULONG],
-        "C_DigestInit": [CK_SESSION_HANDLE, ctypes.POINTER(CK_MECHANISM)],
-        "C_Digest": [CK_SESSION_HANDLE, CK_BYTE_PTR, CK_ULONG, CK_BYTE_PTR, ctypes.POINTER(CK_ULONG)],
         "C_EncryptInit": [CK_SESSION_HANDLE, ctypes.POINTER(CK_MECHANISM), CK_OBJECT_HANDLE],
         "C_Encrypt": [CK_SESSION_HANDLE, CK_BYTE_PTR, CK_ULONG, CK_BYTE_PTR, ctypes.POINTER(CK_ULONG)],
         "C_DecryptInit": [CK_SESSION_HANDLE, ctypes.POINTER(CK_MECHANISM), CK_OBJECT_HANDLE],
@@ -2055,6 +1737,8 @@ def get_token_slots(funcs):
     slots = (CK_SLOT_ID * capacity)()
     rv = funcs["C_GetSlotList"](CK_BBOOL(1), slots, ctypes.byref(count))
     rv_ok(rv, "C_GetSlotList(data)")
+    if not count.value:
+        raise PKCS11Error("Токен не найден")
     # Счётчик после повторного вызова тоже сообщает недоверенный модуль:
     # при CKR_OK он может превысить аллоцированную ёмкость — тогда
     # индексация ниже читала бы за границей буфера. Проверяем до любого
@@ -2174,11 +1858,6 @@ def run_with_session(funcs, slot_id, action, *, rw=False, login_required=False):
             except PKCS11Error as error:
                 cleanup_errors.append(error)
             except BaseException as error:
-                # Биндинг/обёртка funcs может бросить Python-исключение вместо
-                # возврата кода (тот же класс отказа, от которого encrypt_file
-                # защищается в своём finally). Без перехвата выполнение finally
-                # прерывалось бы до C_CloseSession — сессия утекала, а исходная
-                # ошибка действия маскировалась исключением очистки.
                 cleanup_errors.append(
                     PKCS11Error(f"C_Logout: {error.__class__.__name__}: {error}")
                 )
@@ -2219,12 +1898,14 @@ def run_menu(funcs, slot_id):
             continue
         try:
             action()
-        except (SelfCheckError, InvalidModuleLengthError):
+        except (SelfCheckError, InvalidModuleLengthError, EOFError):
             # Провал самопроверки и некорректный результат модуля доходят
             # до main, которая печатает ошибку и возвращает код 1.
             raise
         except PKCS11Error as error:
             print(f"Ошибка: {error}")
+        except MemoryError:
+            print("Недостаточно памяти для операции. Выберите файл меньшего размера.")
         except Exception as error:
             # Неожиданное исключение — признак бага в самом инструменте:
             # без стека такие дефекты недиагностируемы (история: смещённый
@@ -2296,4 +1977,11 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except EOFError:
+        print("Ввод прерван. Для выхода из меню выберите 0.", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nРабота прервана пользователем.", file=sys.stderr)
+        sys.exit(130)
