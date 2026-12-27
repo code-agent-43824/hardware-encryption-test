@@ -78,7 +78,7 @@ jobs:
         run: |
           pyinstaller --onefile --target-arch universal2 --name hardware-encryption-test app.py
           lipo -archs dist/hardware-encryption-test
-          lipo -verify_arch x86_64 arm64 dist/hardware-encryption-test
+          lipo dist/hardware-encryption-test -verify_arch x86_64 arm64
 
       - name: Verify Windows ARM64 executable
         if: matrix.verify_windows_arm64

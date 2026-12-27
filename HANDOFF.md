@@ -54,7 +54,7 @@ PIN и доверенной библиотекой нужной архитект
   Для Windows ARM64 дополнительно проверяется архитектура PE.
   На macOS используйте Python universal2 и добавьте к команде PyInstaller
   `--target-arch universal2`. CI проверяет обе архитектуры Mach-O
-  командой `lipo -verify_arch x86_64 arm64 dist/hardware-encryption-test`.
+  командой `lipo dist/hardware-encryption-test -verify_arch x86_64 arm64`.
 - Возьмите артефакты из этого запуска. Упакуйте для каждой платформы бинарник
   и `lorem-500kb.txt` в корень ZIP. В Linux и macOS сохраните право запуска.
   Проверьте содержимое архивов и подготовьте `SHA256SUMS`.
