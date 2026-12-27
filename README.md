@@ -24,7 +24,7 @@
 | --- | --- | --- |
 | Windows x64 или ARM64 | `.\hardware-encryption-test.exe` | `rtpkcs11ecp.dll` рядом с программой |
 | Linux x64 | `./hardware-encryption-test` | `librtpkcs11ecp.so` рядом с программой |
-| macOS x64 | `./hardware-encryption-test` | `/usr/local/lib/librtpkcs11ecp.dylib` из `RutokenInstaller.pkg` |
+| macOS Intel и Apple Silicon (universal2) | `./hardware-encryption-test` | `/usr/local/lib/librtpkcs11ecp.dylib` из `RutokenInstaller.pkg` |
 
 При запуске из исходников используйте `python app.py` из корня репозитория.
 Для программы и модульных тестов достаточно стандартной библиотеки Python 3.12.
