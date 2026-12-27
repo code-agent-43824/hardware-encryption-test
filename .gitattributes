@@ -1,0 +1,2 @@
+# Keep the benchmark input byte-identical across checkouts.
+testdata/lorem-500kb.txt text eol=lf
